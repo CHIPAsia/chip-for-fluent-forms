@@ -49,6 +49,34 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	const SHOPEE_GROUP = array( 'razer_shopeepay', 'shopee_pay' );
 
 	/**
+	 * Public endpoint rate limits, per IP per minute.
+	 *
+	 * @var int
+	 */
+	const RETURN_RATE_LIMIT = 60;
+
+	/**
+	 * Callback rate limit, per IP per minute.
+	 *
+	 * @var int
+	 */
+	const CALLBACK_RATE_LIMIT = 120;
+
+	/**
+	 * Fixed rate-limit window in seconds.
+	 *
+	 * @var int
+	 */
+	const RATE_LIMIT_WINDOW = 60;
+
+	/**
+	 * Maximum accepted refund webhook body size in bytes.
+	 *
+	 * @var int
+	 */
+	const MAX_WEBHOOK_BODY = 65536;
+
+	/**
 	 * Currencies this gateway accepts.
 	 *
 	 * @var string[]
@@ -109,6 +137,121 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	 */
 	public static function is_usable_response( $response ) {
 		return is_array( $response );
+	}
+
+	/**
+	 * Whether a CHIP purchase status is an explicit failure status.
+	 *
+	 * A missing/unknown status must not be treated as failure: the callback
+	 * remains the authority and a transient API failure must not overwrite a
+	 * paid or refunded transaction.
+	 *
+	 * @param mixed $status CHIP purchase status.
+	 * @return bool
+	 */
+	private static function is_failed_status( $status ) {
+		return in_array( $status, array( 'failed', 'expired', 'cancelled' ), true );
+	}
+
+	/**
+	 * Whether a current transaction status must never be downgraded to failed.
+	 *
+	 * @param mixed $status Current Fluent Forms transaction status.
+	 * @return bool
+	 */
+	private static function is_paid_or_refunded_status( $status ) {
+		return in_array( $status, array( 'paid', 'refunded' ), true );
+	}
+
+	/**
+	 * Applies a per-IP and optional per-item rate limit to a public request.
+	 *
+	 * @param string $scope      Endpoint scope, e.g. return or callback.
+	 * @param int    $ip_limit   Requests allowed per IP per window.
+	 * @param string $identifier Submission identifier for the per-item bucket.
+	 * @param int    $id_limit   Requests allowed per identifier per window.
+	 * @return bool True when the request is allowed.
+	 */
+	private function allow_public_request( $scope, $ip_limit, $identifier = '', $id_limit = 30 ) {
+		$ip = isset( $_SERVER['REMOTE_ADDR'] )
+			? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) )
+			: 'unknown';
+
+		if ( ! $this->consume_rate_limit( $scope . '|ip|' . $ip, $ip_limit ) ) {
+			return false;
+		}
+
+		if ( '' !== $identifier && ! $this->consume_rate_limit( $scope . '|id|' . $identifier, $id_limit ) ) {
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Fixed-window counter backed by a WordPress transient.
+	 *
+	 * @param string $bucket Rate-limit bucket.
+	 * @param int    $limit  Maximum requests per window.
+	 * @return bool True when the bucket has capacity.
+	 */
+	private function consume_rate_limit( $bucket, $limit ) {
+		$key    = 'ff_chip_rl_' . md5( $bucket );
+		$now    = time();
+		$window = self::RATE_LIMIT_WINDOW;
+		$state  = get_transient( $key );
+
+		if ( ! is_array( $state ) || ! isset( $state['start'], $state['count'] ) || ( $now - (int) $state['start'] ) >= $window ) {
+			set_transient(
+				$key,
+				array(
+					'start' => $now,
+					'count' => 1,
+				),
+				$window
+			);
+
+			return true;
+		}
+
+		if ( (int) $state['count'] >= $limit ) {
+			return false;
+		}
+
+		$state['count'] = (int) $state['count'] + 1;
+		set_transient( $key, $state, max( 1, $window - ( $now - (int) $state['start'] ) ) );
+
+		return true;
+	}
+
+	/**
+	 * Acquires the per-submission MySQL lock.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @return bool True only when this request owns the lock.
+	 */
+	private function acquire_payment_lock( $submission_id ) {
+		global $wpdb;
+
+		$lock_name = 'ff_chip_payment_' . absint( $submission_id );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL named lock for per-submission payment serialization.
+		$result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 15)', $lock_name ) );
+
+		return '1' === (string) $result;
+	}
+
+	/**
+	 * Releases the per-submission MySQL lock.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @return void
+	 */
+	private function release_payment_lock( $submission_id ) {
+		global $wpdb;
+
+		$lock_name = 'ff_chip_payment_' . absint( $submission_id );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL named lock release for per-submission payment serialization.
+		$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
 	}
 
 	/**
@@ -592,52 +735,78 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	 */
 	public function redirect( $data ) {
 
+		if ( ! is_array( $data ) || empty( $data['payment_method'] ) || 'chip' !== $data['payment_method'] ) {
+			return;
+		}
+
+		if ( empty( $data['fluentform_payment'] ) || ! isset( $data['transaction_hash'] ) ) {
+			return;
+		}
+
 		$submission_id    = absint( $data['fluentform_payment'] );
 		$transaction_hash = sanitize_text_field( $data['transaction_hash'] );
 
-		if ( 'chip' !== $data['payment_method'] ) {
+		if ( 0 === $submission_id || '' === $transaction_hash ) {
+			return;
+		}
+
+		if ( ! $this->allow_public_request( 'return', self::RETURN_RATE_LIMIT, (string) $submission_id, 30 ) ) {
+			status_header( 429 );
 			return;
 		}
 
 		$this->setSubmissionId( $submission_id );
 
 		$submission = $this->getSubmission();
+		if ( ! $submission ) {
+			return;
+		}
+
 		$option     = $this->get_settings( $submission->form_id );
 		$payment_id = $this->getMetaData( '_chip_purchase_id' );
+
+		if ( empty( $payment_id ) ) {
+			return;
+		}
+
+		$transaction = $this->getTransaction( $transaction_hash, 'transaction_hash' );
+		if ( ! $transaction || (int) $transaction->submission_id !== $submission_id ) {
+			return;
+		}
 
 		$chip    = Chip_Fluent_Forms_API::get_instance( $option['secret_key'], $option['brand_id'] );
 		$payment = $chip->get_payment( $payment_id );
 
-		$GLOBALS['wpdb']->get_results(
-			"SELECT GET_LOCK('ff_chip_payment_$submission_id', 15);"
-		);
-
-		$transaction = $this->getTransaction( $transaction_hash, 'transaction_hash' );
-
-		$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
-
-		if ( $transaction->id !== $transaction_by_charge_id->id ) {
+		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
 			return;
 		}
 
-		// A re-query that failed is treated as "not paid yet" exactly as before:
-		// the transaction is left untouched and the CHIP callback remains the
-		// authority on the final status. get_response_value() keeps the read
-		// safe (call() returns null on every failure shape) without changing
-		// which branch is taken.
-		$payment_status = self::get_response_value( $payment, 'status' );
+		try {
+			$transaction = $this->getTransaction( $transaction_hash, 'transaction_hash' );
 
-		if ( 'paid' !== $transaction->status && 'paid' === $payment_status ) {
-			$this->handlePaid( $submission, $transaction, $payment );
+			$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
+
+			if ( ! $transaction || ! $transaction_by_charge_id || (int) $transaction->id !== (int) $transaction_by_charge_id->id ) {
+				return;
+			}
+
+			// A re-query that failed is treated as "not paid yet" exactly as before:
+			// the transaction is left untouched and the CHIP callback remains the
+			// authority on the final status. get_response_value() keeps the read
+			// safe (call() returns null on every failure shape) without changing
+			// which branch is taken.
+			$payment_status = self::get_response_value( $payment, 'status' );
+
+			if ( 'paid' !== $transaction->status && 'paid' === $payment_status ) {
+				$this->handlePaid( $submission, $transaction, $payment );
+			}
+
+			if ( self::is_failed_status( $payment_status ) && ! self::is_paid_or_refunded_status( $transaction->status ) ) {
+				$this->handleFailed( $submission, $transaction, $payment );
+			}
+		} finally {
+			$this->release_payment_lock( $submission_id );
 		}
-
-		if ( 'failed' !== $transaction->status && 'paid' !== $payment_status ) {
-			$this->handleFailed( $submission, $transaction, $payment );
-		}
-
-		$GLOBALS['wpdb']->get_results(
-			"SELECT RELEASE_LOCK('ff_chip_payment_$submission_id');"
-		);
 
 		$this->handleSessionRedirectBack( $data );
 	}
@@ -817,10 +986,16 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		}
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- CHIP calls this endpoint directly; there is no nonce to send or verify.
-		if ( isset( $_GET['submission_id'] ) ) {
+		$submission_id = isset( $_GET['submission_id'] ) ? (string) absint( $_GET['submission_id'] ) : '';
 
-			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- CHIP calls this endpoint directly; there is no nonce to send or verify.
-			$this->success_callback( absint( $_GET['submission_id'] ) );
+		if ( ! $this->allow_public_request( 'callback', self::CALLBACK_RATE_LIMIT, $submission_id, 60 ) ) {
+			status_header( 429 );
+			return;
+		}
+
+		if ( '' !== $submission_id ) {
+
+			$this->success_callback( (int) $submission_id );
 		} else {
 
 			$this->refund_callback();
@@ -838,41 +1013,53 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		$this->setSubmissionId( $submission_id );
 
 		$submission = $this->getSubmission();
+		if ( ! $submission ) {
+			return;
+		}
+
 		$option     = $this->get_settings( $submission->form_id );
 		$payment_id = $this->getMetaData( '_chip_purchase_id' );
+
+		if ( empty( $payment_id ) ) {
+			return;
+		}
+
+		$transaction = $this->getTransaction( $submission_id, 'submission_id' );
+		if ( ! $transaction ) {
+			return;
+		}
 
 		$chip    = Chip_Fluent_Forms_API::get_instance( $option['secret_key'], $option['brand_id'] );
 		$payment = $chip->get_payment( $payment_id );
 
-		$GLOBALS['wpdb']->get_results(
-			"SELECT GET_LOCK('ff_chip_payment_$submission_id', 15);"
-		);
-
-		$transaction = $this->getTransaction( $submission_id, 'submission_id' );
-
-		$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
-
-		if ( $transaction->id !== $transaction_by_charge_id->id ) {
+		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
 			return;
 		}
 
-		// Same as redirect(): a failed re-query falls through to the old
-		// paid/failed decision instead of returning early. on a null status the
-		// "not paid" branch is what the original code took, and the callback
-		// remains the authority.
-		$payment_status = self::get_response_value( $payment, 'status' );
+		try {
+			$transaction = $this->getTransaction( $submission_id, 'submission_id' );
 
-		if ( 'paid' !== $transaction->status && 'paid' === $payment_status ) {
-			$this->handlePaid( $submission, $transaction, $payment );
+			$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
+
+			if ( ! $transaction || ! $transaction_by_charge_id || (int) $transaction->id !== (int) $transaction_by_charge_id->id ) {
+				return;
+			}
+
+			// Same as redirect(): a failed re-query falls through to the old
+			// paid/failed decision instead of returning early. A null or unknown
+			// status is not a failure and never downgrades a paid transaction.
+			$payment_status = self::get_response_value( $payment, 'status' );
+
+			if ( 'paid' !== $transaction->status && 'paid' === $payment_status ) {
+				$this->handlePaid( $submission, $transaction, $payment );
+			}
+
+			if ( self::is_failed_status( $payment_status ) && ! self::is_paid_or_refunded_status( $transaction->status ) ) {
+				$this->handleFailed( $submission, $transaction, $payment );
+			}
+		} finally {
+			$this->release_payment_lock( $submission_id );
 		}
-
-		if ( 'failed' !== $transaction->status && 'paid' !== $payment_status ) {
-			$this->handleFailed( $submission, $transaction, $payment );
-		}
-
-		$GLOBALS['wpdb']->get_results(
-			"SELECT RELEASE_LOCK('ff_chip_payment_$submission_id');"
-		);
 	}
 
 	/**
@@ -884,7 +1071,17 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	 * @return void
 	 */
 	private function refund_callback() {
-		$content     = file_get_contents( 'php://input' );
+		$content_length = isset( $_SERVER['CONTENT_LENGTH'] ) ? (int) $_SERVER['CONTENT_LENGTH'] : 0;
+
+		if ( $content_length > self::MAX_WEBHOOK_BODY ) {
+			status_header( 413 );
+			return;
+		}
+
+		$content = file_get_contents( 'php://input', false, null, 0, self::MAX_WEBHOOK_BODY + 1 );
+		if ( false === $content || '' === $content || strlen( $content ) > self::MAX_WEBHOOK_BODY ) {
+			return;
+		}
 		$x_signature = isset( $_SERVER['HTTP_X_SIGNATURE'] )
 			? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_SIGNATURE'] ) )
 			: '';
@@ -944,26 +1141,31 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 			return;
 		}
 
-		$GLOBALS['wpdb']->get_results(
-			"SELECT GET_LOCK('ff_chip_payment_$submission_id', 15);"
-		);
-
-		// Get the transaction once, for thread safety.
-		$transaction = $this->getTransaction( $submission_id, 'submission_id' );
-
-		$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
-
-		if ( $transaction->id !== $transaction_by_charge_id->id ) {
+		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
 			return;
 		}
 
-		if ( 'refunded' !== $transaction->status && 'success' === $payment['status'] && 'refund' === $payment['payment']['payment_type'] ) {
-			$this->handleRefund( absint( $payment['payment']['amount'] ), $transaction->id, $submission_id, sanitize_text_field( $payment['id'] ) );
-		}
+		try {
+			// Get the transaction once, for thread safety.
+			$transaction = $this->getTransaction( $submission_id, 'submission_id' );
 
-		$GLOBALS['wpdb']->get_results(
-			"SELECT RELEASE_LOCK('ff_chip_payment_$submission_id');"
-		);
+			$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
+
+			if ( ! $transaction || ! $transaction_by_charge_id || (int) $transaction->id !== (int) $transaction_by_charge_id->id ) {
+				return;
+			}
+
+			$refund_status  = self::get_response_value( $payment, 'status' );
+			$refund_payment = self::get_response_value( $payment, 'payment' );
+			$payment_type   = self::get_response_value( $refund_payment, 'payment_type' );
+			$refund_amount  = self::get_response_value( $refund_payment, 'amount' );
+
+			if ( 'refunded' !== $transaction->status && 'success' === $refund_status && 'refund' === $payment_type ) {
+				$this->handleRefund( absint( $refund_amount ), $transaction->id, $submission_id, sanitize_text_field( $payment['id'] ) );
+			}
+		} finally {
+			$this->release_payment_lock( $submission_id );
+		}
 	}
 
 	/**

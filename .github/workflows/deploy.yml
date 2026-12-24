@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Prepare plugin folder
         run: |
@@ -52,6 +54,18 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "📦 Stage: $STAGE"
           echo "📦 Version: $VERSION"
+
+      - name: Verify release commit is on the default branch
+        if: steps.vars.outputs.stage == 'release'
+        run: |
+          # Only reviewed code that reached the default branch may be published.
+          DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
+          git fetch --no-tags origin "$DEFAULT_BRANCH"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "❌ Refusing to publish: $GITHUB_SHA is not on $DEFAULT_BRANCH"
+            exit 1
+          fi
+          echo "✅ Release commit is on $DEFAULT_BRANCH"
 
       - name: Install SVN
         run: sudo apt-get install -y subversion

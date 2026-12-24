@@ -116,6 +116,46 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 	}
 
 	/**
+	 * Invokes a private static helper for behaviour assertions.
+	 *
+	 * @param string $method Method name.
+	 * @param mixed  $value  Argument.
+	 * @return mixed
+	 */
+	private function invoke_private_static( $method, $value ) {
+		$reflection = new ReflectionMethod( Chip_Fluent_Forms_Purchase::class, $method );
+		$reflection->setAccessible( true );
+
+		return $reflection->invoke( null, $value );
+	}
+
+	/**
+	 * Only an explicit failure status may move a transaction to failed.
+	 */
+	public function test_only_explicit_failure_statuses_are_failed() {
+		foreach ( array( 'failed', 'expired', 'cancelled' ) as $status ) {
+			$this->assertTrue( $this->invoke_private_static( 'is_failed_status', $status ) );
+		}
+
+		foreach ( array( null, '', 'pending', 'paid', 'refunded', 'success' ) as $status ) {
+			$this->assertFalse(
+				$this->invoke_private_static( 'is_failed_status', $status ),
+				'A missing or non-failure CHIP status must not downgrade a transaction.'
+			);
+		}
+	}
+
+	/**
+	 * Paid and refunded transactions must never be downgraded to failed.
+	 */
+	public function test_paid_and_refunded_statuses_are_protected() {
+		$this->assertTrue( $this->invoke_private_static( 'is_paid_or_refunded_status', 'paid' ) );
+		$this->assertTrue( $this->invoke_private_static( 'is_paid_or_refunded_status', 'refunded' ) );
+		$this->assertFalse( $this->invoke_private_static( 'is_paid_or_refunded_status', 'pending' ) );
+		$this->assertFalse( $this->invoke_private_static( 'is_paid_or_refunded_status', 'failed' ) );
+	}
+
+	/**
 	 * The plugin registers its hooks even though it is loaded by the bootstrap.
 	 */
 	public function test_hooks_are_registered_on_load() {
