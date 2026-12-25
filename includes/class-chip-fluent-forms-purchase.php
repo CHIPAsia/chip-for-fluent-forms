@@ -49,6 +49,48 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	const SHOPEE_GROUP = array( 'razer_shopeepay', 'shopee_pay' );
 
 	/**
+	 * Public endpoint rate limits, per IP per minute.
+	 *
+	 * @var int
+	 */
+	const RETURN_RATE_LIMIT = 60;
+
+	/**
+	 * Callback rate limit, per IP per minute.
+	 *
+	 * @var int
+	 */
+	const CALLBACK_RATE_LIMIT = 120;
+
+	/**
+	 * Higher site-wide ceiling used when the client IP is not known to be real.
+	 *
+	 * @var int
+	 */
+	const RETURN_GLOBAL_RATE_LIMIT = 300;
+
+	/**
+	 * Higher site-wide ceiling for callbacks when the client IP is not known.
+	 *
+	 * @var int
+	 */
+	const CALLBACK_GLOBAL_RATE_LIMIT = 600;
+
+	/**
+	 * Fixed rate-limit window in seconds.
+	 *
+	 * @var int
+	 */
+	const RATE_LIMIT_WINDOW = 60;
+
+	/**
+	 * Maximum accepted refund webhook body size in bytes.
+	 *
+	 * @var int
+	 */
+	const MAX_WEBHOOK_BODY = 65536;
+
+	/**
 	 * Currencies this gateway accepts.
 	 *
 	 * @var string[]
@@ -109,6 +151,431 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	 */
 	public static function is_usable_response( $response ) {
 		return is_array( $response );
+	}
+
+	/**
+	 * Whether a CHIP purchase status is an explicit failure status.
+	 *
+	 * A missing/unknown status must not be treated as failure: the callback
+	 * remains the authority and a transient API failure must not overwrite a
+	 * paid or refunded transaction.
+	 *
+	 * @param mixed $status CHIP purchase status.
+	 * @return bool
+	 */
+	private static function is_failed_status( $status ) {
+		return in_array( $status, array( 'failed', 'expired', 'cancelled' ), true );
+	}
+
+	/**
+	 * Whether a refund webhook body exceeds the accepted size.
+	 *
+	 * @param int $content_length Declared Content-Length header, or 0.
+	 * @param int $body_length    Bytes actually read, or 0 before reading.
+	 * @return bool
+	 */
+	private static function is_webhook_body_too_large( $content_length, $body_length ) {
+		return (int) $content_length > self::MAX_WEBHOOK_BODY || (int) $body_length > self::MAX_WEBHOOK_BODY;
+	}
+
+	/**
+	 * Whether a current transaction status must never be downgraded to failed.
+	 *
+	 * @param mixed $status Current Fluent Forms transaction status.
+	 * @return bool
+	 */
+	private static function is_paid_or_refunded_status( $status ) {
+		return in_array( $status, array( 'paid', 'refunded' ), true );
+	}
+
+	/**
+	 * Applies a per-IP rate limit, or a higher site-wide fallback when the
+	 * client IP cannot be determined safely.
+	 *
+	 * @param string $scope    Endpoint scope, e.g. return or callback.
+	 * @param int    $ip_limit Requests allowed per IP per window.
+	 * @return bool True when the request is allowed.
+	 */
+	private function allow_public_request( $scope, $ip_limit ) {
+		$ip = $this->get_client_ip();
+
+		if ( '' === $ip ) {
+			// Behind a proxy/CDN REMOTE_ADDR may be shared. Keep a ceiling
+			// rather than disabling rate limiting, using a higher site-wide
+			// bucket so legitimate traffic is not rejected at the IP limit.
+			$fallback = 'return' === $scope ? self::RETURN_GLOBAL_RATE_LIMIT : self::CALLBACK_GLOBAL_RATE_LIMIT;
+
+			return $this->consume_rate_limit( 'global|' . $scope, $fallback );
+		}
+
+		return $this->consume_rate_limit( $scope . '|ip|' . $ip, $ip_limit );
+	}
+
+	/**
+	 * Returns the real client IP when it can be determined safely.
+	 *
+	 * Order: the ff_chip_client_ip filter, a trusted forwarded address when a
+	 * local/private proxy is in front, Cloudflare's connecting IP when
+	 * REMOTE_ADDR is a Cloudflare range, then a public REMOTE_ADDR. Other
+	 * public proxy/CDN setups must set ff_chip_client_ip; an unknown IP uses
+	 * the higher site-wide fallback bucket instead of disabling the limit.
+	 *
+	 * @return string Client IP, or empty string when not known to be real.
+	 */
+	private function get_client_ip() {
+		$filtered = apply_filters( 'ff_chip_client_ip', '' );
+		$filtered = self::normalize_public_ip( $filtered );
+		if ( '' !== $filtered ) {
+			return $filtered;
+		}
+
+		$remote = isset( $_SERVER['REMOTE_ADDR'] )
+			? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) )
+			: '';
+
+		if ( '' === $remote ) {
+			return '';
+		}
+
+		if ( '' === self::normalize_public_ip( $remote ) ) {
+			return $this->get_forwarded_client_ip( $remote );
+		}
+
+		if ( self::is_cloudflare_ip( $remote ) ) {
+			$cf_ip = isset( $_SERVER['HTTP_CF_CONNECTING_IP'] )
+				? sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) )
+				: '';
+
+			// Without CF-Connecting-IP the edge address is shared, so return
+			// empty and let the caller use the higher site-wide fallback.
+			return self::normalize_public_ip( $cf_ip );
+		}
+
+		return self::normalize_public_ip( $remote );
+	}
+
+	/**
+	 * Picks a public client IP from X-Forwarded-For when a local proxy is used.
+	 *
+	 * X-Forwarded-For is only trusted when the proxy address is explicitly
+	 * listed through the ff_chip_trusted_proxy_ips filter; otherwise a
+	 * client-supplied header could choose its own rate-limit key.
+	 *
+	 * @param string $proxy_ip REMOTE_ADDR of the local proxy.
+	 * @return string
+	 */
+	private function get_forwarded_client_ip( $proxy_ip ) {
+		if ( ! self::is_trusted_proxy_ip( $proxy_ip ) ) {
+			return '';
+		}
+
+		$header = isset( $_SERVER['HTTP_X_FORWARDED_FOR'] )
+			? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) )
+			: '';
+
+		if ( '' === $header ) {
+			return '';
+		}
+
+		$parts = explode( ',', $header );
+		foreach ( array_reverse( $parts ) as $candidate ) {
+			$ip = self::normalize_public_ip( trim( $candidate ) );
+			if ( '' !== $ip ) {
+				return $ip;
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * Normalizes an IP only when it is public and valid.
+	 *
+	 * @param mixed $ip Candidate IP.
+	 * @return string Public IP, or empty string.
+	 */
+	private static function normalize_public_ip( $ip ) {
+		if ( ! is_string( $ip ) ) {
+			return '';
+		}
+
+		$ip = trim( $ip );
+		if ( '' === $ip ) {
+			return '';
+		}
+
+		if ( false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+			return '';
+		}
+
+		return $ip;
+	}
+
+	/**
+	 * Whether an IP matches a configured trusted proxy entry.
+	 *
+	 * @param string $ip Proxy IP.
+	 * @return bool
+	 */
+	private static function is_trusted_proxy_ip( $ip ) {
+		$trusted = apply_filters( 'ff_chip_trusted_proxy_ips', array() );
+		if ( ! is_array( $trusted ) ) {
+			return false;
+		}
+
+		$ranges = array();
+		foreach ( $trusted as $entry ) {
+			if ( is_string( $entry ) && '' !== trim( $entry ) ) {
+				$ranges[] = trim( $entry );
+			}
+		}
+
+		return self::ip_in_ranges( $ip, $ranges );
+	}
+
+	/**
+	 * Cloudflare edge ranges.
+	 *
+	 * @return array
+	 */
+	private static function cloudflare_ranges() {
+		return array(
+			'173.245.48.0/20',
+			'103.21.244.0/22',
+			'103.22.200.0/22',
+			'103.31.4.0/22',
+			'141.101.64.0/18',
+			'108.162.192.0/18',
+			'190.93.240.0/20',
+			'188.114.96.0/20',
+			'197.234.240.0/22',
+			'198.41.128.0/17',
+			'162.158.0.0/15',
+			'104.16.0.0/13',
+			'104.24.0.0/14',
+			'172.64.0.0/13',
+			'131.0.72.0/22',
+			'2400:cb00::/32',
+			'2606:4700::/32',
+			'2803:f800::/32',
+			'2405:b500::/32',
+			'2405:8100::/32',
+			'2a06:98c0::/29',
+			'2c0f:f248::/32',
+		);
+	}
+
+	/**
+	 * Whether an IP is in a Cloudflare edge range.
+	 *
+	 * @param string $ip Public IP address.
+	 * @return bool
+	 */
+	private static function is_cloudflare_ip( $ip ) {
+		return self::ip_in_ranges( $ip, self::cloudflare_ranges() );
+	}
+
+	/**
+	 * Whether an IP is contained in any IP or CIDR entry.
+	 *
+	 * @param string $ip     IP address.
+	 * @param array  $ranges IP or CIDR strings.
+	 * @return bool
+	 */
+	private static function ip_in_ranges( $ip, $ranges ) {
+		$packed = inet_pton( $ip );
+		if ( false === $packed ) {
+			return false;
+		}
+
+		foreach ( $ranges as $cidr ) {
+			if ( false === strpos( $cidr, '/' ) ) {
+				$entry_packed = inet_pton( $cidr );
+				if ( false !== $entry_packed && $entry_packed === $packed ) {
+					return true;
+				}
+				continue;
+			}
+
+			list( $subnet, $bits ) = explode( '/', $cidr );
+			$subnet_packed         = inet_pton( $subnet );
+			if ( false === $subnet_packed || strlen( $packed ) !== strlen( $subnet_packed ) ) {
+				continue;
+			}
+
+			$bits      = (int) $bits;
+			$full      = intdiv( $bits, 8 );
+			$remainder = $bits % 8;
+
+			if ( substr( $packed, 0, $full ) !== substr( $subnet_packed, 0, $full ) ) {
+				continue;
+			}
+
+			if ( 0 === $remainder ) {
+				return true;
+			}
+
+			$mask = ( 0xff << ( 8 - $remainder ) ) & 0xff;
+			if ( ( ord( $packed[ $full ] ) & $mask ) === ( ord( $subnet_packed[ $full ] ) & $mask ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Fixed-window counter.
+	 *
+	 * Uses the persistent object cache's atomic increment when available,
+	 * otherwise an atomic INSERT ... ON DUPLICATE KEY UPDATE row in the
+	 * options table. Both paths keep concurrent requests from exceeding the
+	 * limit through a read-modify-write race.
+	 *
+	 * @param string $bucket Rate-limit bucket.
+	 * @param int    $limit  Maximum requests per window.
+	 * @return bool True when the bucket has capacity.
+	 */
+	private function consume_rate_limit( $bucket, $limit ) {
+		$key = 'ff_chip_rl_' . md5( $bucket );
+
+		if ( function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() ) {
+			return $this->consume_rate_limit_object_cache( $key, $limit );
+		}
+
+		return $this->consume_rate_limit_db( $key, $limit );
+	}
+
+	/**
+	 * Atomic fixed-window counter using a persistent object cache.
+	 *
+	 * @param string $key   Hashed bucket key.
+	 * @param int    $limit Maximum requests per window.
+	 * @return bool
+	 */
+	private function consume_rate_limit_object_cache( $key, $limit ) {
+		$group  = 'ff_chip_rate_limit';
+		$window = self::RATE_LIMIT_WINDOW;
+
+		if ( wp_cache_add( $key, 1, $group, $window ) ) {
+			return $limit >= 1;
+		}
+
+		$count = wp_cache_incr( $key, 1, $group );
+		if ( false === $count ) {
+			// The key may have expired between add() and incr(); retry once so a
+			// legitimate callback at a window boundary is not rejected.
+			if ( wp_cache_add( $key, 1, $group, $window ) ) {
+				return $limit >= 1;
+			}
+
+			$count = wp_cache_incr( $key, 1, $group );
+			if ( false === $count ) {
+				return false;
+			}
+		}
+
+		return (int) $count <= $limit;
+	}
+
+	/**
+	 * Atomic fixed-window counter using an options-table row.
+	 *
+	 * @param string $key   Hashed bucket key.
+	 * @param int    $limit Maximum requests per window.
+	 * @return bool
+	 */
+	private function consume_rate_limit_db( $key, $limit ) {
+		global $wpdb;
+
+		$window = self::RATE_LIMIT_WINDOW;
+		$now    = time();
+		$prefix = (string) ( $now + $window );
+		$name   = '_ff_chip_rl_' . $key;
+		$table  = $wpdb->options;
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+		$sql = $wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+			"INSERT INTO {$table} (option_name, option_value, autoload) VALUES (%s, CONCAT(%s, ':', LAST_INSERT_ID(1)), 'no') ON DUPLICATE KEY UPDATE option_value = IF(CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d, CONCAT(%s, ':', LAST_INSERT_ID(1)), CONCAT(SUBSTRING_INDEX(option_value, ':', 1), ':', LAST_INSERT_ID(CAST(SUBSTRING_INDEX(option_value, ':', -1) AS UNSIGNED) + 1)))",
+			$name,
+			$prefix,
+			$now,
+			$prefix
+		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Atomic fixed-window rate-limit counter; no object cache is available.
+		$result = $wpdb->query( $sql );
+		if ( false === $result ) {
+			// Fail closed if the counter table cannot be updated; returning
+			// true here would disable the public endpoint limit on a DB error.
+			return false;
+		}
+
+		// LAST_INSERT_ID(expr) was set by the INSERT/UPDATE above in this
+		// connection, so this returns this request's own count even when a
+		// concurrent request updates the row before this SELECT runs.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Connection-local LAST_INSERT_ID() read.
+		$count = (int) $wpdb->get_var( 'SELECT LAST_INSERT_ID()' );
+		if ( $count < 1 ) {
+			// Also fail closed when the connection-local count is unavailable.
+			return false;
+		}
+
+		if ( function_exists( 'wp_rand' ) && 1 === wp_rand( 1, 100 ) ) {
+			$this->delete_expired_rate_limit_rows();
+		}
+
+		return $count <= $limit;
+	}
+
+	/**
+	 * Deletes expired rate-limit option rows on a probabilistic basis.
+	 *
+	 * @return void
+	 */
+	private function delete_expired_rate_limit_rows() {
+		global $wpdb;
+
+		$table = $wpdb->options;
+		$like  = $wpdb->esc_like( '_ff_chip_rl_' ) . '%';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+		$sql = $wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+			"DELETE FROM {$table} WHERE option_name LIKE %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d",
+			$like,
+			time()
+		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Probabilistic cleanup of expired rate-limit rows.
+		$wpdb->query( $sql );
+	}
+
+	/**
+	 * Acquires the per-submission MySQL lock.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @return bool True only when this request owns the lock.
+	 */
+	private function acquire_payment_lock( $submission_id ) {
+		global $wpdb;
+
+		$lock_name = 'ff_chip_payment_' . absint( $submission_id );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL named lock for per-submission payment serialization.
+		$result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 15)', $lock_name ) );
+
+		return '1' === (string) $result;
+	}
+
+	/**
+	 * Releases the per-submission MySQL lock.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @return void
+	 */
+	private function release_payment_lock( $submission_id ) {
+		global $wpdb;
+
+		$lock_name = 'ff_chip_payment_' . absint( $submission_id );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL named lock release for per-submission payment serialization.
+		$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
 	}
 
 	/**
@@ -592,52 +1059,81 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	 */
 	public function redirect( $data ) {
 
+		if ( ! is_array( $data ) || empty( $data['payment_method'] ) || 'chip' !== $data['payment_method'] ) {
+			return;
+		}
+
+		if ( empty( $data['fluentform_payment'] ) || ! isset( $data['transaction_hash'] ) ) {
+			return;
+		}
+
 		$submission_id    = absint( $data['fluentform_payment'] );
 		$transaction_hash = sanitize_text_field( $data['transaction_hash'] );
 
-		if ( 'chip' !== $data['payment_method'] ) {
+		if ( 0 === $submission_id || '' === $transaction_hash ) {
+			return;
+		}
+
+		if ( ! $this->allow_public_request( 'return', self::RETURN_RATE_LIMIT ) ) {
+			status_header( 429 );
 			return;
 		}
 
 		$this->setSubmissionId( $submission_id );
 
 		$submission = $this->getSubmission();
+		if ( ! $submission ) {
+			return;
+		}
+
 		$option     = $this->get_settings( $submission->form_id );
 		$payment_id = $this->getMetaData( '_chip_purchase_id' );
+
+		if ( empty( $payment_id ) ) {
+			return;
+		}
+
+		$transaction = $this->getTransaction( $transaction_hash, 'transaction_hash' );
+		if ( ! $transaction || (int) $transaction->submission_id !== $submission_id ) {
+			return;
+		}
 
 		$chip    = Chip_Fluent_Forms_API::get_instance( $option['secret_key'], $option['brand_id'] );
 		$payment = $chip->get_payment( $payment_id );
 
-		$GLOBALS['wpdb']->get_results(
-			"SELECT GET_LOCK('ff_chip_payment_$submission_id', 15);"
-		);
-
-		$transaction = $this->getTransaction( $transaction_hash, 'transaction_hash' );
-
-		$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
-
-		if ( $transaction->id !== $transaction_by_charge_id->id ) {
+		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
+			// The result view only reads the stored status; show it even when
+			// another request currently holds the lock.
+			$this->handleSessionRedirectBack( $data );
 			return;
 		}
 
-		// A re-query that failed is treated as "not paid yet" exactly as before:
-		// the transaction is left untouched and the CHIP callback remains the
-		// authority on the final status. get_response_value() keeps the read
-		// safe (call() returns null on every failure shape) without changing
-		// which branch is taken.
-		$payment_status = self::get_response_value( $payment, 'status' );
+		try {
+			$transaction = $this->getTransaction( $transaction_hash, 'transaction_hash' );
 
-		if ( 'paid' !== $transaction->status && 'paid' === $payment_status ) {
-			$this->handlePaid( $submission, $transaction, $payment );
+			$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
+
+			if ( ! $transaction || ! $transaction_by_charge_id || (int) $transaction->id !== (int) $transaction_by_charge_id->id ) {
+				return;
+			}
+
+			// A re-query that failed is treated as "not paid yet" exactly as before:
+			// the transaction is left untouched and the CHIP callback remains the
+			// authority on the final status. get_response_value() keeps the read
+			// safe (call() returns null on every failure shape) without changing
+			// which branch is taken.
+			$payment_status = self::get_response_value( $payment, 'status' );
+
+			if ( 'paid' !== $transaction->status && 'paid' === $payment_status ) {
+				$this->handlePaid( $submission, $transaction, $payment );
+			}
+
+			if ( self::is_failed_status( $payment_status ) && ! self::is_paid_or_refunded_status( $transaction->status ) && 'failed' !== $transaction->status ) {
+				$this->handleFailed( $submission, $transaction, $payment );
+			}
+		} finally {
+			$this->release_payment_lock( $submission_id );
 		}
-
-		if ( 'failed' !== $transaction->status && 'paid' !== $payment_status ) {
-			$this->handleFailed( $submission, $transaction, $payment );
-		}
-
-		$GLOBALS['wpdb']->get_results(
-			"SELECT RELEASE_LOCK('ff_chip_payment_$submission_id');"
-		);
 
 		$this->handleSessionRedirectBack( $data );
 	}
@@ -817,10 +1313,16 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		}
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- CHIP calls this endpoint directly; there is no nonce to send or verify.
-		if ( isset( $_GET['submission_id'] ) ) {
+		$submission_id = isset( $_GET['submission_id'] ) ? (string) absint( $_GET['submission_id'] ) : '';
 
-			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- CHIP calls this endpoint directly; there is no nonce to send or verify.
-			$this->success_callback( absint( $_GET['submission_id'] ) );
+		if ( ! $this->allow_public_request( 'callback', self::CALLBACK_RATE_LIMIT ) ) {
+			status_header( 429 );
+			return;
+		}
+
+		if ( '' !== $submission_id ) {
+
+			$this->success_callback( (int) $submission_id );
 		} else {
 
 			$this->refund_callback();
@@ -838,41 +1340,56 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		$this->setSubmissionId( $submission_id );
 
 		$submission = $this->getSubmission();
+		if ( ! $submission ) {
+			return;
+		}
+
 		$option     = $this->get_settings( $submission->form_id );
 		$payment_id = $this->getMetaData( '_chip_purchase_id' );
+
+		if ( empty( $payment_id ) ) {
+			return;
+		}
+
+		$transaction = $this->getTransaction( $submission_id, 'submission_id' );
+		if ( ! $transaction ) {
+			return;
+		}
 
 		$chip    = Chip_Fluent_Forms_API::get_instance( $option['secret_key'], $option['brand_id'] );
 		$payment = $chip->get_payment( $payment_id );
 
-		$GLOBALS['wpdb']->get_results(
-			"SELECT GET_LOCK('ff_chip_payment_$submission_id', 15);"
-		);
-
-		$transaction = $this->getTransaction( $submission_id, 'submission_id' );
-
-		$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
-
-		if ( $transaction->id !== $transaction_by_charge_id->id ) {
+		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
+			// CHIP retries non-2xx responses, so do not acknowledge a callback
+			// we could not process while another request holds the lock.
+			status_header( 503 );
 			return;
 		}
 
-		// Same as redirect(): a failed re-query falls through to the old
-		// paid/failed decision instead of returning early. on a null status the
-		// "not paid" branch is what the original code took, and the callback
-		// remains the authority.
-		$payment_status = self::get_response_value( $payment, 'status' );
+		try {
+			$transaction = $this->getTransaction( $submission_id, 'submission_id' );
 
-		if ( 'paid' !== $transaction->status && 'paid' === $payment_status ) {
-			$this->handlePaid( $submission, $transaction, $payment );
+			$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
+
+			if ( ! $transaction || ! $transaction_by_charge_id || (int) $transaction->id !== (int) $transaction_by_charge_id->id ) {
+				return;
+			}
+
+			// Same as redirect(): a failed re-query falls through to the old
+			// paid/failed decision instead of returning early. A null or unknown
+			// status is not a failure and never downgrades a paid transaction.
+			$payment_status = self::get_response_value( $payment, 'status' );
+
+			if ( 'paid' !== $transaction->status && 'paid' === $payment_status ) {
+				$this->handlePaid( $submission, $transaction, $payment );
+			}
+
+			if ( self::is_failed_status( $payment_status ) && ! self::is_paid_or_refunded_status( $transaction->status ) && 'failed' !== $transaction->status ) {
+				$this->handleFailed( $submission, $transaction, $payment );
+			}
+		} finally {
+			$this->release_payment_lock( $submission_id );
 		}
-
-		if ( 'failed' !== $transaction->status && 'paid' !== $payment_status ) {
-			$this->handleFailed( $submission, $transaction, $payment );
-		}
-
-		$GLOBALS['wpdb']->get_results(
-			"SELECT RELEASE_LOCK('ff_chip_payment_$submission_id');"
-		);
 	}
 
 	/**
@@ -884,7 +1401,21 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	 * @return void
 	 */
 	private function refund_callback() {
-		$content     = file_get_contents( 'php://input' );
+		$content_length = isset( $_SERVER['CONTENT_LENGTH'] ) ? (int) $_SERVER['CONTENT_LENGTH'] : 0;
+
+		if ( self::is_webhook_body_too_large( $content_length, 0 ) ) {
+			status_header( 413 );
+			return;
+		}
+
+		$content = $this->read_webhook_input();
+		if ( false === $content || '' === $content ) {
+			return;
+		}
+		if ( self::is_webhook_body_too_large( 0, strlen( $content ) ) ) {
+			status_header( 413 );
+			return;
+		}
 		$x_signature = isset( $_SERVER['HTTP_X_SIGNATURE'] )
 			? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_SIGNATURE'] ) )
 			: '';
@@ -944,26 +1475,43 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 			return;
 		}
 
-		$GLOBALS['wpdb']->get_results(
-			"SELECT GET_LOCK('ff_chip_payment_$submission_id', 15);"
-		);
-
-		// Get the transaction once, for thread safety.
-		$transaction = $this->getTransaction( $submission_id, 'submission_id' );
-
-		$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
-
-		if ( $transaction->id !== $transaction_by_charge_id->id ) {
+		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
+			// A skipped refund webhook is lost forever (there is no return
+			// URL), so ask CHIP to retry the delivery.
+			status_header( 503 );
 			return;
 		}
 
-		if ( 'refunded' !== $transaction->status && 'success' === $payment['status'] && 'refund' === $payment['payment']['payment_type'] ) {
-			$this->handleRefund( absint( $payment['payment']['amount'] ), $transaction->id, $submission_id, sanitize_text_field( $payment['id'] ) );
-		}
+		try {
+			// Get the transaction once, for thread safety.
+			$transaction = $this->getTransaction( $submission_id, 'submission_id' );
 
-		$GLOBALS['wpdb']->get_results(
-			"SELECT RELEASE_LOCK('ff_chip_payment_$submission_id');"
-		);
+			$transaction_by_charge_id = $this->getTransaction( $payment_id, 'charge_id' );
+
+			if ( ! $transaction || ! $transaction_by_charge_id || (int) $transaction->id !== (int) $transaction_by_charge_id->id ) {
+				return;
+			}
+
+			$refund_status  = self::get_response_value( $payment, 'status' );
+			$refund_payment = self::get_response_value( $payment, 'payment' );
+			$payment_type   = self::get_response_value( $refund_payment, 'payment_type' );
+			$refund_amount  = self::get_response_value( $refund_payment, 'amount' );
+
+			if ( 'refunded' !== $transaction->status && 'success' === $refund_status && 'refund' === $payment_type ) {
+				$this->handleRefund( absint( $refund_amount ), $transaction->id, $submission_id, sanitize_text_field( $payment['id'] ) );
+			}
+		} finally {
+			$this->release_payment_lock( $submission_id );
+		}
+	}
+
+	/**
+	 * Reads the refund webhook body up to the size cap.
+	 *
+	 * @return string|false
+	 */
+	protected function read_webhook_input() {
+		return file_get_contents( 'php://input', false, null, 0, self::MAX_WEBHOOK_BODY + 1 );
 	}
 
 	/**

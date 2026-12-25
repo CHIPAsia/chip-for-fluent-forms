@@ -11,6 +11,27 @@ jobs:
     name: PHPUnit + phpcs
     runs-on: ubuntu-latest
 
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: wordpress_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      FF_CHIP_TEST_DB_HOST: 127.0.0.1
+      FF_CHIP_TEST_DB_PORT: '3306'
+      FF_CHIP_TEST_DB_NAME: wordpress_test
+      FF_CHIP_TEST_DB_USER: root
+      FF_CHIP_TEST_DB_PASSWORD: root
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7

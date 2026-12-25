@@ -22,8 +22,21 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
  * @return void
  */
 function ff_chip_uninstall_site() {
+	global $wpdb;
+
 	delete_option( 'fluent_form_chip' );
 	delete_option( 'fluent_form_chip_public_key' );
+
+	$table = $wpdb->options;
+	$like  = $wpdb->esc_like( '_ff_chip_rl_' ) . '%';
+	// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+	$sql = $wpdb->prepare(
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+		"DELETE FROM {$table} WHERE option_name LIKE %s",
+		$like
+	);
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Remove the plugin's rate-limit rows on uninstall.
+	$wpdb->query( $sql );
 }
 
 if ( is_multisite() ) {
