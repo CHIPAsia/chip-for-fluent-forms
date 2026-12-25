@@ -227,7 +227,8 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'db-other', 2 ) ) );
 
 		$row_name = array_key_first( $GLOBALS['wpdb']->options_rows );
-		$before   = explode( ':', $GLOBALS['wpdb']->options_rows[ $row_name ] );
+		$this->assertStringContainsString( 'LAST_INSERT_ID', implode( ' ', $GLOBALS['wpdb']->queries ) );
+		$before = explode( ':', $GLOBALS['wpdb']->options_rows[ $row_name ] );
 		$this->invoke_private( $instance, 'consume_rate_limit', array( 'db-bucket', 2 ) );
 		$after = explode( ':', $GLOBALS['wpdb']->options_rows[ $row_name ] );
 		$this->assertSame( $before[0], $after[0], 'The DB fallback must keep the fixed window expiry instead of sliding it.' );
@@ -535,6 +536,153 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 	}
 
 	/**
+	 * Canonical-equivalent IPv6 trusted proxy entries match.
+	 */
+	public function test_trusted_proxy_ipv6_matches_canonical_form() {
+		$old_remote = $_SERVER['REMOTE_ADDR'] ?? null;
+		$old_xff    = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null;
+
+		$_SERVER['REMOTE_ADDR']          = '::1';
+		$_SERVER['HTTP_X_FORWARDED_FOR'] = '8.8.4.4';
+		$GLOBALS['ff_test_filters']['ff_chip_trusted_proxy_ips'] = static function () {
+			return array( '0:0:0:0:0:0:0:1' );
+		};
+
+		$this->assertSame( '8.8.4.4', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
+
+		unset( $GLOBALS['ff_test_filters']['ff_chip_trusted_proxy_ips'] );
+		if ( null === $old_remote ) {
+			unset( $_SERVER['REMOTE_ADDR'] );
+		} else {
+			$_SERVER['REMOTE_ADDR'] = $old_remote;
+		}
+		if ( null === $old_xff ) {
+			unset( $_SERVER['HTTP_X_FORWARDED_FOR'] );
+		} else {
+			$_SERVER['HTTP_X_FORWARDED_FOR'] = $old_xff;
+		}
+	}
+
+	/**
+	 * An oversized read webhook body returns 413 (chunked-transfer case).
+	 */
+	public function test_refund_callback_returns_413_for_oversized_read_body() {
+		$old_status = $GLOBALS['ff_test_status'] ?? null;
+		$old_length = $_SERVER['CONTENT_LENGTH'] ?? null;
+
+		$GLOBALS['ff_test_status'] = array();
+		unset( $_SERVER['CONTENT_LENGTH'] );
+
+		$purchase       = new FF_Chip_Test_Refund_Purchase();
+		$purchase->body = str_repeat( 'x', 65537 );
+
+		$this->invoke_private( $purchase, 'refund_callback' );
+
+		$this->assertSame( array( 413 ), $GLOBALS['ff_test_status'] );
+
+		if ( null === $old_status ) {
+			unset( $GLOBALS['ff_test_status'] );
+		} else {
+			$GLOBALS['ff_test_status'] = $old_status;
+		}
+		if ( null === $old_length ) {
+			unset( $_SERVER['CONTENT_LENGTH'] );
+		} else {
+			$_SERVER['CONTENT_LENGTH'] = $old_length;
+		}
+	}
+
+	/**
+	 * A refund webhook that cannot acquire the lock returns 503 for retry.
+	 */
+	public function test_refund_callback_returns_503_when_lock_is_not_acquired() {
+		$old = array(
+			'status'       => $GLOBALS['ff_test_status'] ?? null,
+			'wpdb'         => $GLOBALS['wpdb'] ?? null,
+			'transactions' => $GLOBALS['ff_test_transactions'] ?? null,
+			'options'      => $GLOBALS['ff_test_options'] ?? null,
+			'length'       => $_SERVER['CONTENT_LENGTH'] ?? null,
+			'signature'    => $_SERVER['HTTP_X_SIGNATURE'] ?? null,
+		);
+
+		$key = openssl_pkey_new(
+			array(
+				'private_key_bits' => 2048,
+				'private_key_type' => OPENSSL_KEYTYPE_RSA,
+			)
+		);
+		$this->assertNotFalse( $key, 'OpenSSL key generation must be available.' );
+		openssl_pkey_export( $key, $private_key );
+		$details    = openssl_pkey_get_details( $key );
+		$public_key = $details['key'];
+
+		$payload = wp_json_encode(
+			array(
+				'event_type' => 'payment.refunded',
+				'related_to' => array( 'id' => 'pay_123' ),
+				'status'     => 'success',
+				'payment'    => array(
+					'payment_type' => 'refund',
+					'amount'       => 1000,
+				),
+				'id'         => 'ref_123',
+			)
+		);
+		openssl_sign( $payload, $signature, $private_key, OPENSSL_ALGO_SHA256 );
+
+		$GLOBALS['ff_test_status']       = array();
+		$GLOBALS['wpdb']                 = new FF_Chip_Test_Wpdb();
+		$GLOBALS['wpdb']->next_return    = '0';
+		$transaction                     = (object) array(
+			'id'            => 1,
+			'form_id'       => 1,
+			'submission_id' => 7,
+			'status'        => 'paid',
+			'charge_id'     => 'pay_123',
+		);
+		$GLOBALS['ff_test_transactions'] = array(
+			'charge_id'     => array( 'pay_123' => $transaction ),
+			'submission_id' => array( 7 => $transaction ),
+		);
+		$GLOBALS['ff_test_options']      = array(
+			'fluent_form_chip'             => array( 'form-customize-1' => false ),
+			'fluent_form_chip_public_key'  => array( 'public-key' => $public_key ),
+		);
+		$_SERVER['CONTENT_LENGTH']      = '0';
+		$_SERVER['HTTP_X_SIGNATURE']    = base64_encode( $signature );
+
+		$purchase       = new FF_Chip_Test_Refund_Purchase();
+		$purchase->body = $payload;
+
+		$this->invoke_private( $purchase, 'refund_callback' );
+
+		$this->assertSame( array( 503 ), $GLOBALS['ff_test_status'] );
+
+		foreach ( $old as $key_name => $value ) {
+			if ( 'length' === $key_name ) {
+				if ( null === $value ) {
+					unset( $_SERVER['CONTENT_LENGTH'] );
+				} else {
+					$_SERVER['CONTENT_LENGTH'] = $value;
+				}
+			} elseif ( 'signature' === $key_name ) {
+				if ( null === $value ) {
+					unset( $_SERVER['HTTP_X_SIGNATURE'] );
+				} else {
+					$_SERVER['HTTP_X_SIGNATURE'] = $value;
+				}
+			} else {
+				$global = 'wpdb' === $key_name ? 'wpdb' : 'ff_test_' . $key_name;
+				if ( null === $value ) {
+					unset( $GLOBALS[ $global ] );
+				} else {
+					$GLOBALS[ $global ] = $value;
+				}
+			}
+		}
+	}
+
+	/**
 	 * The plugin registers its hooks even though it is loaded by the bootstrap.
 	 */
 	public function test_hooks_are_registered_on_load() {
@@ -657,5 +805,27 @@ class FF_Chip_Test_Wpdb {
 		}
 
 		return 1;
+	}
+}
+
+/**
+ * Purchase double whose webhook body can be supplied by the test.
+ */
+class FF_Chip_Test_Refund_Purchase extends Chip_Fluent_Forms_Purchase {
+
+	/**
+	 * Body returned by read_webhook_input().
+	 *
+	 * @var string
+	 */
+	public $body = '';
+
+	/**
+	 * Returns the test body instead of php://input.
+	 *
+	 * @return string
+	 */
+	protected function read_webhook_input() {
+		return $this->body;
 	}
 }

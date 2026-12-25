@@ -390,7 +390,8 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 
 		foreach ( $ranges as $cidr ) {
 			if ( false === strpos( $cidr, '/' ) ) {
-				if ( $cidr === $ip ) {
+				$entry_packed = inet_pton( $cidr );
+				if ( false !== $entry_packed && $entry_packed === $packed ) {
 					return true;
 				}
 				continue;
@@ -504,6 +505,8 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Atomic fixed-window rate-limit counter; no object cache is available.
 		$result = $wpdb->query( $sql );
 		if ( false === $result ) {
+			// Fail closed if the counter table cannot be updated; returning
+			// true here would disable the public endpoint limit on a DB error.
 			return false;
 		}
 
@@ -513,6 +516,7 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Connection-local LAST_INSERT_ID() read.
 		$count = (int) $wpdb->get_var( 'SELECT LAST_INSERT_ID()' );
 		if ( $count < 1 ) {
+			// Also fail closed when the connection-local count is unavailable.
 			return false;
 		}
 
@@ -1404,7 +1408,7 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 			return;
 		}
 
-		$content = file_get_contents( 'php://input', false, null, 0, self::MAX_WEBHOOK_BODY + 1 );
+		$content = $this->read_webhook_input();
 		if ( false === $content || '' === $content ) {
 			return;
 		}
@@ -1499,6 +1503,15 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		} finally {
 			$this->release_payment_lock( $submission_id );
 		}
+	}
+
+	/**
+	 * Reads the refund webhook body up to the size cap.
+	 *
+	 * @return string|false
+	 */
+	protected function read_webhook_input() {
+		return file_get_contents( 'php://input', false, null, 0, self::MAX_WEBHOOK_BODY + 1 );
 	}
 
 	/**
