@@ -1,5 +1,14 @@
 == Changelog ==
 
+= 1.1.5 2026-12-25 =
+* Fixed   - A failed CHIP status re-query could mark a pending, paid, or refunded transaction as failed. Only explicit failed, expired, or cancelled statuses are now treated as failures.
+* Fixed   - The public return handler and CHIP callbacks now validate the submission, purchase ID, and transaction before calling CHIP, and apply fixed-window rate limits per client IP.
+* Fixed   - A payment lock timeout no longer drops callback or refund processing: callbacks return HTTP 503 so CHIP retries, and the payer still sees the stored result page.
+* Fixed   - Refund webhooks with oversized bodies are rejected, and repeated callbacks no longer overwrite an already settled transaction.
+* Fixed   - The release deploy workflow now verifies that the commit being released is on the default branch before publishing.
+* Changed - Added a threat model and expanded the test suite, including MariaDB integration coverage for the rate-limit SQL.
+* Changed - Rate limiting can derive the client IP through the ff_chip_client_ip filter and trusted proxies through ff_chip_trusted_proxy_ips.
+
 = 1.1.4 2026-11-24 =
 * Fixed   - The settings page no longer warns that the default currency is not supported while MYR is selected and saved. The warning is hidden again when the currency is MYR, and still shown for every other currency.
 * Fixed   - A site with the plugin active but the Fluent Forms payment module unavailable (Fluent Forms Pro not installed or deactivated) no longer fails on every request with a "Class CHIP_FF_Settings not found" error.
