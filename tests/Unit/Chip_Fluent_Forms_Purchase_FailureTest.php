@@ -193,14 +193,49 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 	 * Rate limiting blocks after the configured count in one fixed window.
 	 */
 	public function test_rate_limit_blocks_after_the_limit() {
-		$GLOBALS['ff_test_transients'] = array();
-		$instance                      = $this->purchase_instance();
+		$old_ext                             = $GLOBALS['ff_test_ext_object_cache'] ?? null;
+		$GLOBALS['ff_test_ext_object_cache'] = true;
+		$GLOBALS['ff_test_object_cache']     = array();
+		$instance                            = $this->purchase_instance();
 
 		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'test-bucket', 3 ) ) );
 		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'test-bucket', 3 ) ) );
 		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'test-bucket', 3 ) ) );
 		$this->assertFalse( $this->invoke_private( $instance, 'consume_rate_limit', array( 'test-bucket', 3 ) ) );
 		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'other-bucket', 3 ) ) );
+
+		if ( null === $old_ext ) {
+			unset( $GLOBALS['ff_test_ext_object_cache'] );
+		} else {
+			$GLOBALS['ff_test_ext_object_cache'] = $old_ext;
+		}
+	}
+
+	/**
+	 * The options-table fallback increments atomically and resets on expiry.
+	 */
+	public function test_rate_limit_db_fallback_tracks_count_and_expiry() {
+		$old_wpdb         = $GLOBALS['wpdb'] ?? null;
+		$old_ext          = $GLOBALS['ff_test_ext_object_cache'] ?? null;
+		$GLOBALS['wpdb']  = new FF_Chip_Test_Wpdb();
+		$instance         = $this->purchase_instance();
+
+		$GLOBALS['ff_test_ext_object_cache'] = false;
+		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'db-bucket', 2 ) ) );
+		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'db-bucket', 2 ) ) );
+		$this->assertFalse( $this->invoke_private( $instance, 'consume_rate_limit', array( 'db-bucket', 2 ) ) );
+		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'db-other', 2 ) ) );
+
+		$row_name = array_key_first( $GLOBALS['wpdb']->options_rows );
+		$GLOBALS['wpdb']->options_rows[ $row_name ] = ( time() - 10 ) . ':99';
+		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'db-bucket', 2 ) ) );
+
+		$GLOBALS['wpdb'] = $old_wpdb;
+		if ( null === $old_ext ) {
+			unset( $GLOBALS['ff_test_ext_object_cache'] );
+		} else {
+			$GLOBALS['ff_test_ext_object_cache'] = $old_ext;
+		}
 	}
 
 	/**
@@ -230,7 +265,9 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 	 */
 	public function test_allow_public_request_skips_unknown_client_ip() {
 		$old                            = isset( $_SERVER['REMOTE_ADDR'] ) ? $_SERVER['REMOTE_ADDR'] : null;
-		$GLOBALS['ff_test_transients'] = array();
+		$old_ext                        = $GLOBALS['ff_test_ext_object_cache'] ?? null;
+		$GLOBALS['ff_test_ext_object_cache'] = true;
+		$GLOBALS['ff_test_object_cache'] = array();
 		$instance                       = $this->purchase_instance();
 
 		$_SERVER['REMOTE_ADDR'] = '10.0.0.5';
@@ -239,7 +276,7 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 		}
 
 		$_SERVER['REMOTE_ADDR'] = '8.8.8.8';
-		$GLOBALS['ff_test_transients'] = array();
+		$GLOBALS['ff_test_object_cache'] = array();
 		$this->assertTrue( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
 		$this->assertFalse( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
 
@@ -247,6 +284,11 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 			unset( $_SERVER['REMOTE_ADDR'] );
 		} else {
 			$_SERVER['REMOTE_ADDR'] = $old;
+		}
+		if ( null === $old_ext ) {
+			unset( $GLOBALS['ff_test_ext_object_cache'] );
+		} else {
+			$GLOBALS['ff_test_ext_object_cache'] = $old_ext;
 		}
 	}
 
@@ -294,6 +336,27 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 class FF_Chip_Test_Wpdb {
 
 	/**
+	 * Options table name.
+	 *
+	 * @var string
+	 */
+	public $options = 'wp_options';
+
+	/**
+	 * Simulated options-table rows.
+	 *
+	 * @var array
+	 */
+	public $options_rows = array();
+
+	/**
+	 * Last prepared query and arguments.
+	 *
+	 * @var array
+	 */
+	public $prepared = array();
+
+	/**
 	 * Result returned by get_var().
 	 *
 	 * @var string|null
@@ -315,6 +378,7 @@ class FF_Chip_Test_Wpdb {
 	 * @return string
 	 */
 	public function prepare( $query, ...$args ) {
+		$this->prepared  = array( $query, $args );
 		$this->queries[] = $query . ' ' . implode( ' ', $args );
 
 		return $query;
@@ -328,7 +392,44 @@ class FF_Chip_Test_Wpdb {
 	 */
 	public function get_var( $query ) {
 		$this->queries[] = $query;
+		$prepared        = $this->prepared;
+
+		if ( ! empty( $prepared ) && false !== strpos( $prepared[0], 'SELECT option_value' ) ) {
+			$name = $prepared[1][0] ?? '';
+
+			return $this->options_rows[ $name ] ?? null;
+		}
 
 		return $this->next_return;
+	}
+
+	/**
+	 * Simulates the atomic INSERT ... ON DUPLICATE KEY UPDATE counter.
+	 *
+	 * @param string $query Prepared query.
+	 * @return int
+	 */
+	public function query( $query ) {
+		$prepared = $this->prepared;
+
+		if ( ! empty( $prepared ) && false !== strpos( $prepared[0], 'INSERT INTO' ) ) {
+			$args   = $prepared[1];
+			$name   = $args[0] ?? '';
+			$insert = $args[1] ?? '';
+			$now    = (int) ( $args[2] ?? 0 );
+			$prefix = $args[4] ?? '';
+
+			if ( ! isset( $this->options_rows[ $name ] ) ) {
+				$this->options_rows[ $name ] = $insert;
+			} else {
+				$parts  = explode( ':', $this->options_rows[ $name ] );
+				$expiry = (int) ( $parts[0] ?? 0 );
+				$count  = (int) ( $parts[1] ?? 0 );
+
+				$this->options_rows[ $name ] = $expiry <= $now ? $insert : $prefix . ( $count + 1 );
+			}
+		}
+
+		return 1;
 	}
 }

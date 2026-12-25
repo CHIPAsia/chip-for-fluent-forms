@@ -223,39 +223,84 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	}
 
 	/**
-	 * Fixed-window counter backed by a WordPress transient.
+	 * Fixed-window counter.
+	 *
+	 * Uses the persistent object cache's atomic increment when available,
+	 * otherwise an atomic INSERT ... ON DUPLICATE KEY UPDATE row in the
+	 * options table. Both paths keep concurrent requests from exceeding the
+	 * limit through a read-modify-write race.
 	 *
 	 * @param string $bucket Rate-limit bucket.
 	 * @param int    $limit  Maximum requests per window.
 	 * @return bool True when the bucket has capacity.
 	 */
 	private function consume_rate_limit( $bucket, $limit ) {
-		$key    = 'ff_chip_rl_' . md5( $bucket );
-		$now    = time();
-		$window = self::RATE_LIMIT_WINDOW;
-		$state  = get_transient( $key );
+		$key = 'ff_chip_rl_' . md5( $bucket );
 
-		if ( ! is_array( $state ) || ! isset( $state['start'], $state['count'] ) || ( $now - (int) $state['start'] ) >= $window ) {
-			set_transient(
-				$key,
-				array(
-					'start' => $now,
-					'count' => 1,
-				),
-				$window
-			);
-
-			return true;
+		if ( function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() ) {
+			return $this->consume_rate_limit_object_cache( $key, $limit );
 		}
 
-		if ( (int) $state['count'] >= $limit ) {
+		return $this->consume_rate_limit_db( $key, $limit );
+	}
+
+	/**
+	 * Atomic fixed-window counter using a persistent object cache.
+	 *
+	 * @param string $key   Hashed bucket key.
+	 * @param int    $limit Maximum requests per window.
+	 * @return bool
+	 */
+	private function consume_rate_limit_object_cache( $key, $limit ) {
+		$group  = 'ff_chip_rate_limit';
+		$window = self::RATE_LIMIT_WINDOW;
+
+		if ( wp_cache_add( $key, 1, $group, $window ) ) {
+			return $limit >= 1;
+		}
+
+		$count = wp_cache_incr( $key, 1, $group );
+		if ( false === $count ) {
 			return false;
 		}
 
-		$state['count'] = (int) $state['count'] + 1;
-		set_transient( $key, $state, max( 1, $window - ( $now - (int) $state['start'] ) ) );
+		return (int) $count <= $limit;
+	}
 
-		return true;
+	/**
+	 * Atomic fixed-window counter using an options-table row.
+	 *
+	 * @param string $key   Hashed bucket key.
+	 * @param int    $limit Maximum requests per window.
+	 * @return bool
+	 */
+	private function consume_rate_limit_db( $key, $limit ) {
+		global $wpdb;
+
+		$window = self::RATE_LIMIT_WINDOW;
+		$now    = time();
+		$prefix = (string) ( $now + $window ) . ':';
+		$name   = '_ff_chip_rl_' . $key;
+		$insert = $prefix . '1';
+		$table  = $wpdb->options;
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+		$sql = $wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+			"INSERT INTO {$table} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = IF(CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d, %s, CONCAT(%s, CAST(SUBSTRING_INDEX(option_value, ':', -1) AS UNSIGNED) + 1))",
+			$name,
+			$insert,
+			$now,
+			$insert,
+			$prefix
+		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Atomic fixed-window rate-limit counter; no object cache is available.
+		$wpdb->query( $sql );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Atomic fixed-window rate-limit counter; no object cache is available.
+		$stored = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$table} WHERE option_name = %s", $name ) );
+		$parts  = explode( ':', (string) $stored );
+		$count  = isset( $parts[1] ) ? (int) $parts[1] : 1;
+
+		return $count <= $limit;
 	}
 
 	/**

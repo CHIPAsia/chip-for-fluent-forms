@@ -99,11 +99,57 @@ if ( ! function_exists( 'set_transient' ) ) {
 	 */
 	function set_transient( $key, $value, $expiration = 0 ) {
 		$GLOBALS['ff_test_transients'][ $key ] = array(
-			'value'  => $value,
+			'value'   => $value,
 			'expires' => time() + (int) $expiration,
 		);
 
 		return true;
+	}
+}
+
+if ( ! function_exists( 'wp_using_ext_object_cache' ) ) {
+	/**
+	 * @return bool
+	 */
+	function wp_using_ext_object_cache() {
+		return ! empty( $GLOBALS['ff_test_ext_object_cache'] );
+	}
+}
+
+if ( ! function_exists( 'wp_cache_add' ) ) {
+	/**
+	 * @param string $key    Cache key.
+	 * @param mixed  $data   Value.
+	 * @param string $group  Group.
+	 * @param int    $expire TTL.
+	 * @return bool
+	 */
+	function wp_cache_add( $key, $data, $group = '', $expire = 0 ) {
+		if ( isset( $GLOBALS['ff_test_object_cache'][ $group ][ $key ] ) ) {
+			return false;
+		}
+
+		$GLOBALS['ff_test_object_cache'][ $group ][ $key ] = $data;
+
+		return true;
+	}
+}
+
+if ( ! function_exists( 'wp_cache_incr' ) ) {
+	/**
+	 * @param string $key    Cache key.
+	 * @param int    $offset Increment.
+	 * @param string $group  Group.
+	 * @return int|false
+	 */
+	function wp_cache_incr( $key, $offset = 1, $group = '' ) {
+		if ( ! isset( $GLOBALS['ff_test_object_cache'][ $group ][ $key ] ) ) {
+			return false;
+		}
+
+		$GLOBALS['ff_test_object_cache'][ $group ][ $key ] += $offset;
+
+		return $GLOBALS['ff_test_object_cache'][ $group ][ $key ];
 	}
 }
 
