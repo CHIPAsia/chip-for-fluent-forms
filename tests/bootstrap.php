@@ -62,6 +62,10 @@ if ( ! function_exists( 'apply_filters' ) ) {
 	 * @return mixed
 	 */
 	function apply_filters( $hook, $value ) {
+		if ( isset( $GLOBALS['ff_test_filters'][ $hook ] ) && is_callable( $GLOBALS['ff_test_filters'][ $hook ] ) ) {
+			return call_user_func( $GLOBALS['ff_test_filters'][ $hook ], $value );
+		}
+
 		return $value;
 	}
 }

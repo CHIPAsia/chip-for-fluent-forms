@@ -262,7 +262,13 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 
 		$_SERVER['REMOTE_ADDR']          = '10.0.0.5';
 		$_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.5, 8.8.4.4';
+		$this->assertSame( '', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
+
+		$GLOBALS['ff_test_filters']['ff_chip_trusted_proxy_ips'] = static function () {
+			return array( '10.0.0.0/8' );
+		};
 		$this->assertSame( '8.8.4.4', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
+		unset( $GLOBALS['ff_test_filters']['ff_chip_trusted_proxy_ips'] );
 
 		$_SERVER['REMOTE_ADDR']          = '173.245.48.1';
 		$_SERVER['HTTP_CF_CONNECTING_IP'] = '9.9.9.9';

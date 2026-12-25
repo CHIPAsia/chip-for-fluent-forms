@@ -238,7 +238,7 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		}
 
 		if ( '' === self::normalize_public_ip( $remote ) ) {
-			return $this->get_forwarded_client_ip();
+			return $this->get_forwarded_client_ip( $remote );
 		}
 
 		if ( self::is_cloudflare_ip( $remote ) ) {
@@ -246,6 +246,8 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 				? sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) )
 				: '';
 
+			// Without CF-Connecting-IP the edge address is shared, so return
+			// empty and let the caller use the higher site-wide fallback.
 			return self::normalize_public_ip( $cf_ip );
 		}
 
@@ -255,9 +257,18 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	/**
 	 * Picks a public client IP from X-Forwarded-For when a local proxy is used.
 	 *
+	 * X-Forwarded-For is only trusted when the proxy address is explicitly
+	 * listed through the ff_chip_trusted_proxy_ips filter; otherwise a
+	 * client-supplied header could choose its own rate-limit key.
+	 *
+	 * @param string $proxy_ip REMOTE_ADDR of the local proxy.
 	 * @return string
 	 */
-	private function get_forwarded_client_ip() {
+	private function get_forwarded_client_ip( $proxy_ip ) {
+		if ( ! self::is_trusted_proxy_ip( $proxy_ip ) ) {
+			return '';
+		}
+
 		$header = isset( $_SERVER['HTTP_X_FORWARDED_FOR'] )
 			? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) )
 			: '';
@@ -301,13 +312,34 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	}
 
 	/**
-	 * Whether an IP is in a Cloudflare edge range.
+	 * Whether an IP matches a configured trusted proxy entry.
 	 *
-	 * @param string $ip Public IP address.
+	 * @param string $ip Proxy IP.
 	 * @return bool
 	 */
-	private static function is_cloudflare_ip( $ip ) {
-		$ranges = array(
+	private static function is_trusted_proxy_ip( $ip ) {
+		$trusted = apply_filters( 'ff_chip_trusted_proxy_ips', array() );
+		if ( ! is_array( $trusted ) ) {
+			return false;
+		}
+
+		$ranges = array();
+		foreach ( $trusted as $entry ) {
+			if ( is_string( $entry ) && '' !== trim( $entry ) ) {
+				$ranges[] = trim( $entry );
+			}
+		}
+
+		return self::ip_in_ranges( $ip, $ranges );
+	}
+
+	/**
+	 * Cloudflare edge ranges.
+	 *
+	 * @return array
+	 */
+	private static function cloudflare_ranges() {
+		return array(
 			'173.245.48.0/20',
 			'103.21.244.0/22',
 			'103.22.200.0/22',
@@ -331,13 +363,39 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 			'2a06:98c0::/29',
 			'2c0f:f248::/32',
 		);
+	}
 
+	/**
+	 * Whether an IP is in a Cloudflare edge range.
+	 *
+	 * @param string $ip Public IP address.
+	 * @return bool
+	 */
+	private static function is_cloudflare_ip( $ip ) {
+		return self::ip_in_ranges( $ip, self::cloudflare_ranges() );
+	}
+
+	/**
+	 * Whether an IP is contained in any IP or CIDR entry.
+	 *
+	 * @param string $ip     IP address.
+	 * @param array  $ranges IP or CIDR strings.
+	 * @return bool
+	 */
+	private static function ip_in_ranges( $ip, $ranges ) {
 		$packed = inet_pton( $ip );
 		if ( false === $packed ) {
 			return false;
 		}
 
 		foreach ( $ranges as $cidr ) {
+			if ( false === strpos( $cidr, '/' ) ) {
+				if ( $cidr === $ip ) {
+					return true;
+				}
+				continue;
+			}
+
 			list( $subnet, $bits ) = explode( '/', $cidr );
 			$subnet_packed         = inet_pton( $subnet );
 			if ( false === $subnet_packed || strlen( $packed ) !== strlen( $subnet_packed ) ) {
@@ -471,7 +529,7 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
 		$sql = $wpdb->prepare(
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
-			"DELETE FROM {$table} WHERE option_name LIKE %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) < %d",
+			"DELETE FROM {$table} WHERE option_name LIKE %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d",
 			$like,
 			time()
 		);
