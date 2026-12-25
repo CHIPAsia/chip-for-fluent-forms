@@ -63,6 +63,20 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	const CALLBACK_RATE_LIMIT = 120;
 
 	/**
+	 * Higher site-wide ceiling used when the client IP is not known to be real.
+	 *
+	 * @var int
+	 */
+	const RETURN_GLOBAL_RATE_LIMIT = 300;
+
+	/**
+	 * Higher site-wide ceiling for callbacks when the client IP is not known.
+	 *
+	 * @var int
+	 */
+	const CALLBACK_GLOBAL_RATE_LIMIT = 600;
+
+	/**
 	 * Fixed rate-limit window in seconds.
 	 *
 	 * @var int
@@ -175,7 +189,8 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	}
 
 	/**
-	 * Applies a per-IP rate limit to a public request.
+	 * Applies a per-IP rate limit, or a higher site-wide fallback when the
+	 * client IP cannot be determined safely.
 	 *
 	 * @param string $scope    Endpoint scope, e.g. return or callback.
 	 * @param int    $ip_limit Requests allowed per IP per window.
@@ -185,33 +200,96 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		$ip = $this->get_client_ip();
 
 		if ( '' === $ip ) {
-			// Behind a reverse proxy/CDN REMOTE_ADDR is shared, so a per-IP
-			// limit would become one site-wide budget. Skip it unless the
-			// deployment provides a real client IP through ff_chip_client_ip.
-			return true;
+			// Behind a proxy/CDN REMOTE_ADDR may be shared. Keep a ceiling
+			// rather than disabling rate limiting, using a higher site-wide
+			// bucket so legitimate traffic is not rejected at the IP limit.
+			$fallback = 'return' === $scope ? self::RETURN_GLOBAL_RATE_LIMIT : self::CALLBACK_GLOBAL_RATE_LIMIT;
+
+			return $this->consume_rate_limit( 'global|' . $scope, $fallback );
 		}
 
 		return $this->consume_rate_limit( $scope . '|ip|' . $ip, $ip_limit );
 	}
 
 	/**
-	 * Returns the real client IP when REMOTE_ADDR is a public address.
+	 * Returns the real client IP when it can be determined safely.
 	 *
-	 * Deployments behind a proxy can supply the client IP through the
-	 * ff_chip_client_ip filter; private, reserved, and loopback addresses
-	 * are treated as unknown so a shared proxy address cannot exhaust one
-	 * site-wide bucket.
+	 * Order: the ff_chip_client_ip filter, a trusted forwarded address when a
+	 * local/private proxy is in front, Cloudflare's connecting IP when
+	 * REMOTE_ADDR is a Cloudflare range, then a public REMOTE_ADDR. Other
+	 * public proxy/CDN setups must set ff_chip_client_ip; an unknown IP uses
+	 * the higher site-wide fallback bucket instead of disabling the limit.
 	 *
 	 * @return string Client IP, or empty string when not known to be real.
 	 */
 	private function get_client_ip() {
-		$ip = isset( $_SERVER['REMOTE_ADDR'] )
+		$filtered = apply_filters( 'ff_chip_client_ip', '' );
+		$filtered = self::normalize_public_ip( $filtered );
+		if ( '' !== $filtered ) {
+			return $filtered;
+		}
+
+		$remote = isset( $_SERVER['REMOTE_ADDR'] )
 			? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) )
 			: '';
 
-		$ip = apply_filters( 'ff_chip_client_ip', $ip );
+		if ( '' === $remote ) {
+			return '';
+		}
 
-		if ( ! is_string( $ip ) || '' === $ip ) {
+		if ( '' === self::normalize_public_ip( $remote ) ) {
+			return $this->get_forwarded_client_ip();
+		}
+
+		if ( self::is_cloudflare_ip( $remote ) ) {
+			$cf_ip = isset( $_SERVER['HTTP_CF_CONNECTING_IP'] )
+				? sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) )
+				: '';
+
+			return self::normalize_public_ip( $cf_ip );
+		}
+
+		return self::normalize_public_ip( $remote );
+	}
+
+	/**
+	 * Picks a public client IP from X-Forwarded-For when a local proxy is used.
+	 *
+	 * @return string
+	 */
+	private function get_forwarded_client_ip() {
+		$header = isset( $_SERVER['HTTP_X_FORWARDED_FOR'] )
+			? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) )
+			: '';
+
+		if ( '' === $header ) {
+			return '';
+		}
+
+		$parts = explode( ',', $header );
+		foreach ( array_reverse( $parts ) as $candidate ) {
+			$ip = self::normalize_public_ip( trim( $candidate ) );
+			if ( '' !== $ip ) {
+				return $ip;
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * Normalizes an IP only when it is public and valid.
+	 *
+	 * @param mixed $ip Candidate IP.
+	 * @return string Public IP, or empty string.
+	 */
+	private static function normalize_public_ip( $ip ) {
+		if ( ! is_string( $ip ) ) {
+			return '';
+		}
+
+		$ip = trim( $ip );
+		if ( '' === $ip ) {
 			return '';
 		}
 
@@ -220,6 +298,71 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		}
 
 		return $ip;
+	}
+
+	/**
+	 * Whether an IP is in a Cloudflare edge range.
+	 *
+	 * @param string $ip Public IP address.
+	 * @return bool
+	 */
+	private static function is_cloudflare_ip( $ip ) {
+		$ranges = array(
+			'173.245.48.0/20',
+			'103.21.244.0/22',
+			'103.22.200.0/22',
+			'103.31.4.0/22',
+			'141.101.64.0/18',
+			'108.162.192.0/18',
+			'190.93.240.0/20',
+			'188.114.96.0/20',
+			'197.234.240.0/22',
+			'198.41.128.0/17',
+			'162.158.0.0/15',
+			'104.16.0.0/13',
+			'104.24.0.0/14',
+			'172.64.0.0/13',
+			'131.0.72.0/22',
+			'2400:cb00::/32',
+			'2606:4700::/32',
+			'2803:f800::/32',
+			'2405:b500::/32',
+			'2405:8100::/32',
+			'2a06:98c0::/29',
+			'2c0f:f248::/32',
+		);
+
+		$packed = inet_pton( $ip );
+		if ( false === $packed ) {
+			return false;
+		}
+
+		foreach ( $ranges as $cidr ) {
+			list( $subnet, $bits ) = explode( '/', $cidr );
+			$subnet_packed         = inet_pton( $subnet );
+			if ( false === $subnet_packed || strlen( $packed ) !== strlen( $subnet_packed ) ) {
+				continue;
+			}
+
+			$bits      = (int) $bits;
+			$full      = intdiv( $bits, 8 );
+			$remainder = $bits % 8;
+
+			if ( substr( $packed, 0, $full ) !== substr( $subnet_packed, 0, $full ) ) {
+				continue;
+			}
+
+			if ( 0 === $remainder ) {
+				return true;
+			}
+
+			$mask = ( 0xff << ( 8 - $remainder ) ) & 0xff;
+			if ( ( ord( $packed[ $full ] ) & $mask ) === ( ord( $subnet_packed[ $full ] ) & $mask ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -261,7 +404,16 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 
 		$count = wp_cache_incr( $key, 1, $group );
 		if ( false === $count ) {
-			return false;
+			// The key may have expired between add() and incr(); retry once so a
+			// legitimate callback at a window boundary is not rejected.
+			if ( wp_cache_add( $key, 1, $group, $window ) ) {
+				return $limit >= 1;
+			}
+
+			$count = wp_cache_incr( $key, 1, $group );
+			if ( false === $count ) {
+				return false;
+			}
 		}
 
 		return (int) $count <= $limit;
@@ -286,12 +438,11 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
 		$sql = $wpdb->prepare(
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
-			"INSERT INTO {$table} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = IF(CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d, %s, CONCAT(%s, CAST(SUBSTRING_INDEX(option_value, ':', -1) AS UNSIGNED) + 1))",
+			"INSERT INTO {$table} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = IF(CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d, %s, CONCAT(SUBSTRING_INDEX(option_value, ':', 1), ':', CAST(SUBSTRING_INDEX(option_value, ':', -1) AS UNSIGNED) + 1))",
 			$name,
 			$insert,
 			$now,
-			$insert,
-			$prefix
+			$insert
 		);
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Atomic fixed-window rate-limit counter; no object cache is available.
 		$wpdb->query( $sql );
@@ -300,7 +451,32 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		$parts  = explode( ':', (string) $stored );
 		$count  = isset( $parts[1] ) ? (int) $parts[1] : 1;
 
+		if ( function_exists( 'wp_rand' ) && 1 === wp_rand( 1, 100 ) ) {
+			$this->delete_expired_rate_limit_rows();
+		}
+
 		return $count <= $limit;
+	}
+
+	/**
+	 * Deletes expired rate-limit option rows on a probabilistic basis.
+	 *
+	 * @return void
+	 */
+	private function delete_expired_rate_limit_rows() {
+		global $wpdb;
+
+		$table = $wpdb->options;
+		$like  = $wpdb->esc_like( '_ff_chip_rl_' ) . '%';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+		$sql = $wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
+			"DELETE FROM {$table} WHERE option_name LIKE %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) < %d",
+			$like,
+			time()
+		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Probabilistic cleanup of expired rate-limit rows.
+		$wpdb->query( $sql );
 	}
 
 	/**

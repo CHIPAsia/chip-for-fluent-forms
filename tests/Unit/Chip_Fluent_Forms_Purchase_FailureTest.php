@@ -227,6 +227,11 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'db-other', 2 ) ) );
 
 		$row_name = array_key_first( $GLOBALS['wpdb']->options_rows );
+		$before   = explode( ':', $GLOBALS['wpdb']->options_rows[ $row_name ] );
+		$this->invoke_private( $instance, 'consume_rate_limit', array( 'db-bucket', 2 ) );
+		$after = explode( ':', $GLOBALS['wpdb']->options_rows[ $row_name ] );
+		$this->assertSame( $before[0], $after[0], 'The DB fallback must keep the fixed window expiry instead of sliding it.' );
+
 		$GLOBALS['wpdb']->options_rows[ $row_name ] = ( time() - 10 ) . ':99';
 		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'db-bucket', 2 ) ) );
 
@@ -242,7 +247,9 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 	 * Private/proxy addresses are not used as per-IP rate-limit keys.
 	 */
 	public function test_client_ip_skips_private_and_accepts_public() {
-		$old = isset( $_SERVER['REMOTE_ADDR'] ) ? $_SERVER['REMOTE_ADDR'] : null;
+		$old_remote = $_SERVER['REMOTE_ADDR'] ?? null;
+		$old_xff    = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null;
+		$old_cf     = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? null;
 
 		$_SERVER['REMOTE_ADDR'] = '8.8.8.8';
 		$this->assertSame( '8.8.8.8', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
@@ -253,29 +260,48 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 		$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
 		$this->assertSame( '', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
 
-		if ( null === $old ) {
+		$_SERVER['REMOTE_ADDR']          = '10.0.0.5';
+		$_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.5, 8.8.4.4';
+		$this->assertSame( '8.8.4.4', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
+
+		$_SERVER['REMOTE_ADDR']          = '173.245.48.1';
+		$_SERVER['HTTP_CF_CONNECTING_IP'] = '9.9.9.9';
+		$this->assertSame( '9.9.9.9', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
+
+		if ( null === $old_remote ) {
 			unset( $_SERVER['REMOTE_ADDR'] );
 		} else {
-			$_SERVER['REMOTE_ADDR'] = $old;
+			$_SERVER['REMOTE_ADDR'] = $old_remote;
+		}
+		if ( null === $old_xff ) {
+			unset( $_SERVER['HTTP_X_FORWARDED_FOR'] );
+		} else {
+			$_SERVER['HTTP_X_FORWARDED_FOR'] = $old_xff;
+		}
+		if ( null === $old_cf ) {
+			unset( $_SERVER['HTTP_CF_CONNECTING_IP'] );
+		} else {
+			$_SERVER['HTTP_CF_CONNECTING_IP'] = $old_cf;
 		}
 	}
 
 	/**
-	 * Unknown client IPs bypass the per-IP bucket instead of sharing one.
+	 * Unknown client IPs still hit the higher site-wide fallback bucket.
 	 */
-	public function test_allow_public_request_skips_unknown_client_ip() {
-		$old                            = isset( $_SERVER['REMOTE_ADDR'] ) ? $_SERVER['REMOTE_ADDR'] : null;
-		$old_ext                        = $GLOBALS['ff_test_ext_object_cache'] ?? null;
+	public function test_allow_public_request_uses_global_fallback_for_unknown_ip() {
+		$old                                = isset( $_SERVER['REMOTE_ADDR'] ) ? $_SERVER['REMOTE_ADDR'] : null;
+		$old_ext                            = $GLOBALS['ff_test_ext_object_cache'] ?? null;
 		$GLOBALS['ff_test_ext_object_cache'] = true;
-		$GLOBALS['ff_test_object_cache'] = array();
-		$instance                       = $this->purchase_instance();
+		$GLOBALS['ff_test_object_cache']     = array();
+		$instance                           = $this->purchase_instance();
 
 		$_SERVER['REMOTE_ADDR'] = '10.0.0.5';
-		for ( $i = 0; $i < 5; $i++ ) {
+		for ( $i = 0; $i < 300; $i++ ) {
 			$this->assertTrue( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
 		}
+		$this->assertFalse( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
 
-		$_SERVER['REMOTE_ADDR'] = '8.8.8.8';
+		$_SERVER['REMOTE_ADDR']          = '8.8.8.8';
 		$GLOBALS['ff_test_object_cache'] = array();
 		$this->assertTrue( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
 		$this->assertFalse( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
@@ -417,7 +443,6 @@ class FF_Chip_Test_Wpdb {
 			$name   = $args[0] ?? '';
 			$insert = $args[1] ?? '';
 			$now    = (int) ( $args[2] ?? 0 );
-			$prefix = $args[4] ?? '';
 
 			if ( ! isset( $this->options_rows[ $name ] ) ) {
 				$this->options_rows[ $name ] = $insert;
@@ -426,7 +451,7 @@ class FF_Chip_Test_Wpdb {
 				$expiry = (int) ( $parts[0] ?? 0 );
 				$count  = (int) ( $parts[1] ?? 0 );
 
-				$this->options_rows[ $name ] = $expiry <= $now ? $insert : $prefix . ( $count + 1 );
+				$this->options_rows[ $name ] = $expiry <= $now ? $insert : $expiry . ':' . ( $count + 1 );
 			}
 		}
 
