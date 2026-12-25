@@ -2,7 +2,7 @@
 <!-- threat-model-format: 1 -->
 
 ## System
-WordPress plugin that registers CHIP as a Fluent Forms Pro payment method. A payer submits a Fluent Forms form, the plugin creates a CHIP purchase and redirects the payer to CHIP; CHIP returns the payer by redirect and calls the plugin's public IPN endpoint; signed CHIP refund webhooks update the Fluent Forms transaction. The plugin runs inside a WordPress site exposed to the internet (assumed), usually as a single-site install (assumed), and stores merchant credentials in WordPress options. It ships the plugin PHP and settings assets; tests, scripts, and GitHub workflows do not ship.
+WordPress plugin that registers CHIP as a Fluent Forms Pro payment method. A payer submits a Fluent Forms form, the plugin creates a CHIP purchase and redirects the payer to CHIP; CHIP returns the payer by redirect and calls the plugin's public IPN endpoint; signed CHIP refund webhooks update the Fluent Forms transaction. The plugin runs inside a WordPress site exposed to the internet (assumed), usually as a single-site install (assumed), and stores merchant credentials in WordPress options. It ships the plugin PHP and settings assets; tests, scripts, and GitHub workflows do not ship. Public rate limiting assumes `REMOTE_ADDR` is a public client IP; deployments behind a reverse proxy/CDN must restore a real client IP through the `ff_chip_client_ip` filter, otherwise the per-IP limit is skipped to avoid one site-wide bucket (assumed).
 
 ## Principals
 - P1 unauthenticated internet user / payer: submits public Fluent Forms forms and can send arbitrary requests to public WordPress endpoints. Controls form answers, query arguments on the payment return and IPN endpoints, and request headers/body. Trusted for: nothing by default.
@@ -30,6 +30,7 @@ WordPress plugin that registers CHIP as a Fluent Forms Pro payment method. A pay
 - W7 Payment-method whitelist configuration is bypassed or silently widened to unavailable/disallowed methods (assumed).
 
 ## Not wanted
+- (assumed) Live production payment testing, real CHIP/SMS delivery, and destructive deployment changes are outside this assessment.
 
 ## Validation
 - V1 A finding names the request, the principal that sends it, the handler path to the state change, and the concrete observable result.
@@ -74,7 +75,7 @@ WordPress plugin that registers CHIP as a Fluent Forms Pro payment method. A pay
   - I12 A CHIP API client instance is keyed by the credential pair, so a per-form override cannot reuse another form's credentials. Enforced: `includes/class-chip-fluent-forms-api.php` `get_instance`.
   - I13 API requests use the fixed CHIP root URL and carry the secret key only in the Authorization header; TLS verification is enabled unless the explicit filter overrides it. Enforced: `includes/class-chip-fluent-forms-api.php` `request`.
   - I14 The plugin boots only when the Fluent Forms payment classes are available, and uninstall removes the plugin's stored options. Enforced: `chip-for-fluent-forms.php` `load_chip_for_fluent_forms`; `uninstall.php` `ff_chip_uninstall_site`.
-  - I15 A release or tag deploy publishes only a commit reachable from the default branch. Enforced: `.github/workflows/deploy.yml` `Verify release commit is on the default branch`.
+  - I15 A deploy (trunk or release) publishes only a commit reachable from the default branch. Enforced: `.github/workflows/deploy.yml` `Verify deploy commit is on the default branch`.
 
 ## Global invariants
 - G1 Lower-trust principals cannot make a transaction paid without a CHIP response that reports `paid` and matches the stored purchase/charge ID. Enforced: `includes/class-chip-fluent-forms-purchase.php` `redirect`, `success_callback`.

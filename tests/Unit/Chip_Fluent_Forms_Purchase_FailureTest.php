@@ -119,14 +119,38 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 	 * Invokes a private static helper for behaviour assertions.
 	 *
 	 * @param string $method Method name.
-	 * @param mixed  $value  Argument.
+	 * @param mixed  ...$args Arguments.
 	 * @return mixed
 	 */
-	private function invoke_private_static( $method, $value ) {
+	private function invoke_private_static( $method, ...$args ) {
 		$reflection = new ReflectionMethod( Chip_Fluent_Forms_Purchase::class, $method );
 		$reflection->setAccessible( true );
 
-		return $reflection->invoke( null, $value );
+		return $reflection->invokeArgs( null, $args );
+	}
+
+	/**
+	 * Invokes a private instance helper for behaviour assertions.
+	 *
+	 * @param object $instance Purchase instance.
+	 * @param string $method   Method name.
+	 * @param array  $args     Arguments.
+	 * @return mixed
+	 */
+	private function invoke_private( $instance, $method, $args = array() ) {
+		$reflection = new ReflectionMethod( Chip_Fluent_Forms_Purchase::class, $method );
+		$reflection->setAccessible( true );
+
+		return $reflection->invokeArgs( $instance, $args );
+	}
+
+	/**
+	 * @return Chip_Fluent_Forms_Purchase
+	 */
+	private function purchase_instance() {
+		$reflection = new ReflectionClass( Chip_Fluent_Forms_Purchase::class );
+
+		return $reflection->newInstanceWithoutConstructor();
 	}
 
 	/**
@@ -156,6 +180,103 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 	}
 
 	/**
+	 * The webhook body cap applies to declared and actual body sizes.
+	 */
+	public function test_webhook_body_size_limit_applies_to_both_paths() {
+		$this->assertFalse( $this->invoke_private_static( 'is_webhook_body_too_large', 65536, 0 ) );
+		$this->assertFalse( $this->invoke_private_static( 'is_webhook_body_too_large', 0, 65536 ) );
+		$this->assertTrue( $this->invoke_private_static( 'is_webhook_body_too_large', 65537, 0 ) );
+		$this->assertTrue( $this->invoke_private_static( 'is_webhook_body_too_large', 0, 65537 ) );
+	}
+
+	/**
+	 * Rate limiting blocks after the configured count in one fixed window.
+	 */
+	public function test_rate_limit_blocks_after_the_limit() {
+		$GLOBALS['ff_test_transients'] = array();
+		$instance                      = $this->purchase_instance();
+
+		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'test-bucket', 3 ) ) );
+		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'test-bucket', 3 ) ) );
+		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'test-bucket', 3 ) ) );
+		$this->assertFalse( $this->invoke_private( $instance, 'consume_rate_limit', array( 'test-bucket', 3 ) ) );
+		$this->assertTrue( $this->invoke_private( $instance, 'consume_rate_limit', array( 'other-bucket', 3 ) ) );
+	}
+
+	/**
+	 * Private/proxy addresses are not used as per-IP rate-limit keys.
+	 */
+	public function test_client_ip_skips_private_and_accepts_public() {
+		$old = isset( $_SERVER['REMOTE_ADDR'] ) ? $_SERVER['REMOTE_ADDR'] : null;
+
+		$_SERVER['REMOTE_ADDR'] = '8.8.8.8';
+		$this->assertSame( '8.8.8.8', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
+
+		$_SERVER['REMOTE_ADDR'] = '10.0.0.5';
+		$this->assertSame( '', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
+
+		$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+		$this->assertSame( '', $this->invoke_private( $this->purchase_instance(), 'get_client_ip' ) );
+
+		if ( null === $old ) {
+			unset( $_SERVER['REMOTE_ADDR'] );
+		} else {
+			$_SERVER['REMOTE_ADDR'] = $old;
+		}
+	}
+
+	/**
+	 * Unknown client IPs bypass the per-IP bucket instead of sharing one.
+	 */
+	public function test_allow_public_request_skips_unknown_client_ip() {
+		$old                            = isset( $_SERVER['REMOTE_ADDR'] ) ? $_SERVER['REMOTE_ADDR'] : null;
+		$GLOBALS['ff_test_transients'] = array();
+		$instance                       = $this->purchase_instance();
+
+		$_SERVER['REMOTE_ADDR'] = '10.0.0.5';
+		for ( $i = 0; $i < 5; $i++ ) {
+			$this->assertTrue( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
+		}
+
+		$_SERVER['REMOTE_ADDR'] = '8.8.8.8';
+		$GLOBALS['ff_test_transients'] = array();
+		$this->assertTrue( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
+		$this->assertFalse( $this->invoke_private( $instance, 'allow_public_request', array( 'return', 1 ) ) );
+
+		if ( null === $old ) {
+			unset( $_SERVER['REMOTE_ADDR'] );
+		} else {
+			$_SERVER['REMOTE_ADDR'] = $old;
+		}
+	}
+
+	/**
+	 * Named locks require the MySQL "1" result and are released with the key.
+	 */
+	public function test_payment_lock_checks_result_and_releases() {
+		$old_wpdb          = $GLOBALS['wpdb'] ?? null;
+		$GLOBALS['wpdb']   = new FF_Chip_Test_Wpdb();
+		$instance          = $this->purchase_instance();
+
+		$GLOBALS['wpdb']->next_return = '1';
+		$this->assertTrue( $this->invoke_private( $instance, 'acquire_payment_lock', array( 7 ) ) );
+		$this->assertStringContainsString( 'GET_LOCK', implode( ' ', $GLOBALS['wpdb']->queries ) );
+
+		$GLOBALS['wpdb']->next_return = '0';
+		$this->assertFalse( $this->invoke_private( $instance, 'acquire_payment_lock', array( 7 ) ) );
+
+		$GLOBALS['wpdb']->next_return = null;
+		$this->assertFalse( $this->invoke_private( $instance, 'acquire_payment_lock', array( 7 ) ) );
+
+		$GLOBALS['wpdb']->queries = array();
+		$this->invoke_private( $instance, 'release_payment_lock', array( 7 ) );
+		$this->assertStringContainsString( 'RELEASE_LOCK', implode( ' ', $GLOBALS['wpdb']->queries ) );
+		$this->assertStringContainsString( 'ff_chip_payment_7', implode( ' ', $GLOBALS['wpdb']->queries ) );
+
+		$GLOBALS['wpdb'] = $old_wpdb;
+	}
+
+	/**
 	 * The plugin registers its hooks even though it is loaded by the bootstrap.
 	 */
 	public function test_hooks_are_registered_on_load() {
@@ -164,5 +285,50 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 		$this->assertContains( 'fluentform/process_payment_chip', $hooks );
 		$this->assertContains( 'fluentform/payment_frameless_chip', $hooks );
 		$this->assertContains( 'fluentform/ipn_endpoint_chip', $hooks );
+	}
+}
+
+/**
+ * Minimal wpdb double for named-lock tests.
+ */
+class FF_Chip_Test_Wpdb {
+
+	/**
+	 * Result returned by get_var().
+	 *
+	 * @var string|null
+	 */
+	public $next_return = '1';
+
+	/**
+	 * Queries passed to get_var().
+	 *
+	 * @var array
+	 */
+	public $queries = array();
+
+	/**
+	 * Formats a prepared query and records it.
+	 *
+	 * @param string $query Query template.
+	 * @param mixed  ...$args Arguments.
+	 * @return string
+	 */
+	public function prepare( $query, ...$args ) {
+		$this->queries[] = $query . ' ' . implode( ' ', $args );
+
+		return $query;
+	}
+
+	/**
+	 * Records the query and returns the configured result.
+	 *
+	 * @param string $query Query.
+	 * @return string|null
+	 */
+	public function get_var( $query ) {
+		$this->queries[] = $query;
+
+		return $this->next_return;
 	}
 }

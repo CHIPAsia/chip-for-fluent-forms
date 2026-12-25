@@ -45,6 +45,68 @@ if ( ! function_exists( 'sanitize_text_field' ) ) {
 	}
 }
 
+if ( ! function_exists( 'wp_unslash' ) ) {
+	/**
+	 * @param mixed $value Value to unslash.
+	 * @return mixed
+	 */
+	function wp_unslash( $value ) {
+		return $value;
+	}
+}
+
+if ( ! function_exists( 'apply_filters' ) ) {
+	/**
+	 * @param string $hook  Hook name.
+	 * @param mixed  $value Value.
+	 * @return mixed
+	 */
+	function apply_filters( $hook, $value ) {
+		return $value;
+	}
+}
+
+if ( ! function_exists( 'status_header' ) ) {
+	/**
+	 * @param int $code HTTP status code.
+	 * @return void
+	 */
+	function status_header( $code ) {
+		$GLOBALS['ff_test_status'][] = $code;
+	}
+}
+
+if ( ! function_exists( 'get_transient' ) ) {
+	/**
+	 * @param string $key Transient key.
+	 * @return mixed
+	 */
+	function get_transient( $key ) {
+		if ( ! isset( $GLOBALS['ff_test_transients'][ $key ] ) ) {
+			return false;
+		}
+
+		return $GLOBALS['ff_test_transients'][ $key ]['value'];
+	}
+}
+
+if ( ! function_exists( 'set_transient' ) ) {
+	/**
+	 * @param string $key        Transient key.
+	 * @param mixed  $value      Value.
+	 * @param int    $expiration TTL in seconds.
+	 * @return bool
+	 */
+	function set_transient( $key, $value, $expiration = 0 ) {
+		$GLOBALS['ff_test_transients'][ $key ] = array(
+			'value'  => $value,
+			'expires' => time() + (int) $expiration,
+		);
+
+		return true;
+	}
+}
+
 if ( ! function_exists( 'add_action' ) ) {
 	/**
 	 * Records registered hooks so tests can assert on them.

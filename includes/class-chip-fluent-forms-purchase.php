@@ -154,6 +154,17 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	}
 
 	/**
+	 * Whether a refund webhook body exceeds the accepted size.
+	 *
+	 * @param int $content_length Declared Content-Length header, or 0.
+	 * @param int $body_length    Bytes actually read, or 0 before reading.
+	 * @return bool
+	 */
+	private static function is_webhook_body_too_large( $content_length, $body_length ) {
+		return (int) $content_length > self::MAX_WEBHOOK_BODY || (int) $body_length > self::MAX_WEBHOOK_BODY;
+	}
+
+	/**
 	 * Whether a current transaction status must never be downgraded to failed.
 	 *
 	 * @param mixed $status Current Fluent Forms transaction status.
@@ -164,28 +175,51 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	}
 
 	/**
-	 * Applies a per-IP and optional per-item rate limit to a public request.
+	 * Applies a per-IP rate limit to a public request.
 	 *
-	 * @param string $scope      Endpoint scope, e.g. return or callback.
-	 * @param int    $ip_limit   Requests allowed per IP per window.
-	 * @param string $identifier Submission identifier for the per-item bucket.
-	 * @param int    $id_limit   Requests allowed per identifier per window.
+	 * @param string $scope    Endpoint scope, e.g. return or callback.
+	 * @param int    $ip_limit Requests allowed per IP per window.
 	 * @return bool True when the request is allowed.
 	 */
-	private function allow_public_request( $scope, $ip_limit, $identifier = '', $id_limit = 30 ) {
+	private function allow_public_request( $scope, $ip_limit ) {
+		$ip = $this->get_client_ip();
+
+		if ( '' === $ip ) {
+			// Behind a reverse proxy/CDN REMOTE_ADDR is shared, so a per-IP
+			// limit would become one site-wide budget. Skip it unless the
+			// deployment provides a real client IP through ff_chip_client_ip.
+			return true;
+		}
+
+		return $this->consume_rate_limit( $scope . '|ip|' . $ip, $ip_limit );
+	}
+
+	/**
+	 * Returns the real client IP when REMOTE_ADDR is a public address.
+	 *
+	 * Deployments behind a proxy can supply the client IP through the
+	 * ff_chip_client_ip filter; private, reserved, and loopback addresses
+	 * are treated as unknown so a shared proxy address cannot exhaust one
+	 * site-wide bucket.
+	 *
+	 * @return string Client IP, or empty string when not known to be real.
+	 */
+	private function get_client_ip() {
 		$ip = isset( $_SERVER['REMOTE_ADDR'] )
 			? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) )
-			: 'unknown';
+			: '';
 
-		if ( ! $this->consume_rate_limit( $scope . '|ip|' . $ip, $ip_limit ) ) {
-			return false;
+		$ip = apply_filters( 'ff_chip_client_ip', $ip );
+
+		if ( ! is_string( $ip ) || '' === $ip ) {
+			return '';
 		}
 
-		if ( '' !== $identifier && ! $this->consume_rate_limit( $scope . '|id|' . $identifier, $id_limit ) ) {
-			return false;
+		if ( false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+			return '';
 		}
 
-		return true;
+		return $ip;
 	}
 
 	/**
@@ -750,7 +784,7 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 			return;
 		}
 
-		if ( ! $this->allow_public_request( 'return', self::RETURN_RATE_LIMIT, (string) $submission_id, 30 ) ) {
+		if ( ! $this->allow_public_request( 'return', self::RETURN_RATE_LIMIT ) ) {
 			status_header( 429 );
 			return;
 		}
@@ -778,6 +812,9 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		$payment = $chip->get_payment( $payment_id );
 
 		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
+			// The result view only reads the stored status; show it even when
+			// another request currently holds the lock.
+			$this->handleSessionRedirectBack( $data );
 			return;
 		}
 
@@ -801,7 +838,7 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 				$this->handlePaid( $submission, $transaction, $payment );
 			}
 
-			if ( self::is_failed_status( $payment_status ) && ! self::is_paid_or_refunded_status( $transaction->status ) ) {
+			if ( self::is_failed_status( $payment_status ) && ! self::is_paid_or_refunded_status( $transaction->status ) && 'failed' !== $transaction->status ) {
 				$this->handleFailed( $submission, $transaction, $payment );
 			}
 		} finally {
@@ -988,7 +1025,7 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- CHIP calls this endpoint directly; there is no nonce to send or verify.
 		$submission_id = isset( $_GET['submission_id'] ) ? (string) absint( $_GET['submission_id'] ) : '';
 
-		if ( ! $this->allow_public_request( 'callback', self::CALLBACK_RATE_LIMIT, $submission_id, 60 ) ) {
+		if ( ! $this->allow_public_request( 'callback', self::CALLBACK_RATE_LIMIT ) ) {
 			status_header( 429 );
 			return;
 		}
@@ -1033,6 +1070,9 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		$payment = $chip->get_payment( $payment_id );
 
 		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
+			// CHIP retries non-2xx responses, so do not acknowledge a callback
+			// we could not process while another request holds the lock.
+			status_header( 503 );
 			return;
 		}
 
@@ -1054,7 +1094,7 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 				$this->handlePaid( $submission, $transaction, $payment );
 			}
 
-			if ( self::is_failed_status( $payment_status ) && ! self::is_paid_or_refunded_status( $transaction->status ) ) {
+			if ( self::is_failed_status( $payment_status ) && ! self::is_paid_or_refunded_status( $transaction->status ) && 'failed' !== $transaction->status ) {
 				$this->handleFailed( $submission, $transaction, $payment );
 			}
 		} finally {
@@ -1073,13 +1113,17 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 	private function refund_callback() {
 		$content_length = isset( $_SERVER['CONTENT_LENGTH'] ) ? (int) $_SERVER['CONTENT_LENGTH'] : 0;
 
-		if ( $content_length > self::MAX_WEBHOOK_BODY ) {
+		if ( self::is_webhook_body_too_large( $content_length, 0 ) ) {
 			status_header( 413 );
 			return;
 		}
 
 		$content = file_get_contents( 'php://input', false, null, 0, self::MAX_WEBHOOK_BODY + 1 );
-		if ( false === $content || '' === $content || strlen( $content ) > self::MAX_WEBHOOK_BODY ) {
+		if ( false === $content || '' === $content ) {
+			return;
+		}
+		if ( self::is_webhook_body_too_large( 0, strlen( $content ) ) ) {
+			status_header( 413 );
 			return;
 		}
 		$x_signature = isset( $_SERVER['HTTP_X_SIGNATURE'] )
@@ -1142,6 +1186,9 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		}
 
 		if ( ! $this->acquire_payment_lock( $submission_id ) ) {
+			// A skipped refund webhook is lost forever (there is no return
+			// URL), so ask CHIP to retry the delivery.
+			status_header( 503 );
 			return;
 		}
 
