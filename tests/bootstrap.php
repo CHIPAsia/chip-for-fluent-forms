@@ -18,6 +18,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 define( 'FF_CHIP_PLUGIN_PATH', dirname( __DIR__ ) . '/' );
 define( 'FF_CHIP_MODULE_VERSION', 'v1.1.4' );
+if ( ! defined( 'FF_CHIP_FSLUG' ) ) {
+	define( 'FF_CHIP_FSLUG', 'fluent_form_chip' );
+}
 
 require_once __DIR__ . '/../vendor/autoload.php';
 
@@ -174,6 +177,73 @@ if ( ! function_exists( 'add_action' ) ) {
 	}
 }
 
+if ( ! function_exists( 'get_option' ) ) {
+	/**
+	 * @param string $key     Option name.
+	 * @param mixed  $default Default.
+	 * @return mixed
+	 */
+	function get_option( $key, $default = false ) {
+		return $GLOBALS['ff_test_options'][ $key ] ?? $default;
+	}
+}
+
+if ( ! function_exists( 'wp_json_encode' ) ) {
+	/**
+	 * @param mixed $data Data.
+	 * @return string|false
+	 */
+	function wp_json_encode( $data ) {
+		return json_encode( $data );
+	}
+}
+
+if ( ! function_exists( 'wp_remote_request' ) ) {
+	/**
+	 * @param string $url  URL.
+	 * @param array  $args Request args.
+	 * @return array
+	 */
+	function wp_remote_request( $url, $args = array() ) {
+		$GLOBALS['ff_test_http_requests'][] = array( $url, $args );
+
+		return $GLOBALS['ff_test_http_response'] ?? array(
+			'response' => array( 'code' => 200 ),
+			'body'     => '{}',
+		);
+	}
+}
+
+if ( ! function_exists( 'wp_remote_retrieve_body' ) ) {
+	/**
+	 * @param array $response Response.
+	 * @return string
+	 */
+	function wp_remote_retrieve_body( $response ) {
+		return is_array( $response ) ? ( $response['body'] ?? '' ) : '';
+	}
+}
+
+if ( ! function_exists( 'wp_remote_retrieve_response_code' ) ) {
+	/**
+	 * @param array $response Response.
+	 * @return int
+	 */
+	function wp_remote_retrieve_response_code( $response ) {
+		return is_array( $response ) ? (int) ( $response['response']['code'] ?? 0 ) : 0;
+	}
+}
+
+if ( ! function_exists( '__' ) ) {
+	/**
+	 * @param string $text Text.
+	 * @return string
+	 */
+	function __( $text ) {
+		return $text;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Fluent Forms / Fluent Forms Pro stubs.
 //
@@ -187,6 +257,13 @@ if ( ! class_exists( 'FluentFormPro\Payments\PaymentMethods\BaseProcessor' ) ) {
 		class BaseProcessor {
 			public function __construct() {}
 			protected function add_action() {}
+			public function setSubmissionId( $id ) { $GLOBALS[\'ff_test_submission_id\'] = $id; }
+			public function getSubmission() { return $GLOBALS[\'ff_test_submission\'] ?? null; }
+			public function getMetaData( $key ) { return $GLOBALS[\'ff_test_meta\'][ $key ] ?? null; }
+			public function getTransaction( $value, $column = \'id\' ) { return $GLOBALS[\'ff_test_transactions\'][ $column ][ $value ] ?? null; }
+			public function getForm() { return $GLOBALS[\'ff_test_form\'] ?? null; }
+			public function getReturnData() { return array(); }
+			public function showPaymentView( $data ) { $GLOBALS[\'ff_test_payment_view\'][] = $data; }
 		}'
 	);
 }

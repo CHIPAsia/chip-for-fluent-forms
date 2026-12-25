@@ -351,6 +351,190 @@ class Chip_Fluent_Forms_Purchase_FailureTest extends TestCase {
 	}
 
 	/**
+	 * A callback that cannot acquire the lock returns 503 so CHIP retries.
+	 */
+	public function test_success_callback_returns_503_when_lock_is_not_acquired() {
+		$old = array(
+			'status'       => $GLOBALS['ff_test_status'] ?? null,
+			'wpdb'         => $GLOBALS['wpdb'] ?? null,
+			'submission'   => $GLOBALS['ff_test_submission'] ?? null,
+			'meta'         => $GLOBALS['ff_test_meta'] ?? null,
+			'transactions' => $GLOBALS['ff_test_transactions'] ?? null,
+			'options'      => $GLOBALS['ff_test_options'] ?? null,
+			'http'         => $GLOBALS['ff_test_http_response'] ?? null,
+		);
+
+		$GLOBALS['ff_test_status']         = array();
+		$GLOBALS['wpdb']                   = new FF_Chip_Test_Wpdb();
+		$GLOBALS['wpdb']->next_return      = '0';
+		$GLOBALS['ff_test_submission']     = (object) array(
+			'id'      => 7,
+			'form_id' => 1,
+		);
+		$GLOBALS['ff_test_meta']           = array( '_chip_purchase_id' => 'pay_123' );
+		$transaction                       = (object) array(
+			'id'            => 1,
+			'submission_id' => 7,
+			'status'        => 'pending',
+			'charge_id'     => 'pay_123',
+		);
+		$GLOBALS['ff_test_transactions']   = array(
+			'submission_id' => array( 7 => $transaction ),
+			'charge_id'     => array( 'pay_123' => $transaction ),
+		);
+		$GLOBALS['ff_test_options']        = array(
+			'fluent_form_chip' => array(
+				'secret-key'        => 'sk_test',
+				'brand-id'          => 'br_test',
+				'due-strict-timing' => '',
+			),
+		);
+		$GLOBALS['ff_test_http_response'] = array(
+			'response' => array( 'code' => 200 ),
+			'body'     => wp_json_encode( array( 'status' => 'paid', 'id' => 'pay_123' ) ),
+		);
+
+		$this->invoke_private( $this->purchase_instance(), 'success_callback', array( 7 ) );
+
+		$this->assertSame( array( 503 ), array_values( array_unique( $GLOBALS['ff_test_status'] ) ) );
+
+		foreach ( $old as $key => $value ) {
+			$global = 'ff_test_' . $key;
+			if ( 'wpdb' === $key ) {
+				$global = 'wpdb';
+			} elseif ( 'http' === $key ) {
+				$global = 'ff_test_http_response';
+			}
+
+			if ( null === $value ) {
+				unset( $GLOBALS[ $global ] );
+			} else {
+				$GLOBALS[ $global ] = $value;
+			}
+		}
+	}
+
+	/**
+	 * A redirect that cannot acquire the lock still shows the stored result view.
+	 */
+	public function test_redirect_shows_result_view_when_lock_is_not_acquired() {
+		$old = array(
+			'status'       => $GLOBALS['ff_test_status'] ?? null,
+			'wpdb'         => $GLOBALS['wpdb'] ?? null,
+			'submission'   => $GLOBALS['ff_test_submission'] ?? null,
+			'meta'         => $GLOBALS['ff_test_meta'] ?? null,
+			'transactions' => $GLOBALS['ff_test_transactions'] ?? null,
+			'options'      => $GLOBALS['ff_test_options'] ?? null,
+			'http'         => $GLOBALS['ff_test_http_response'] ?? null,
+			'view'         => $GLOBALS['ff_test_payment_view'] ?? null,
+			'remote'       => $_SERVER['REMOTE_ADDR'] ?? null,
+			'ext'          => $GLOBALS['ff_test_ext_object_cache'] ?? null,
+		);
+
+		$GLOBALS['ff_test_status']           = array();
+		$GLOBALS['ff_test_payment_view']     = array();
+		$GLOBALS['wpdb']                     = new FF_Chip_Test_Wpdb();
+		$GLOBALS['wpdb']->next_return        = '0';
+		$GLOBALS['ff_test_submission']       = (object) array(
+			'id'      => 7,
+			'form_id' => 1,
+		);
+		$GLOBALS['ff_test_meta']             = array( '_chip_purchase_id' => 'pay_123' );
+		$transaction                         = (object) array(
+			'id'            => 1,
+			'submission_id' => 7,
+			'status'        => 'paid',
+			'charge_id'     => 'pay_123',
+		);
+		$GLOBALS['ff_test_transactions']     = array(
+			'submission_id' => array( 7 => $transaction ),
+			'transaction_hash' => array( 'hash_123' => $transaction ),
+			'charge_id'     => array( 'pay_123' => $transaction ),
+		);
+		$GLOBALS['ff_test_options']          = array(
+			'fluent_form_chip' => array(
+				'secret-key'        => 'sk_test',
+				'brand-id'          => 'br_test',
+				'due-strict-timing' => '',
+			),
+		);
+		$GLOBALS['ff_test_http_response']    = array(
+			'response' => array( 'code' => 200 ),
+			'body'     => wp_json_encode( array( 'status' => 'paid', 'id' => 'pay_123' ) ),
+		);
+		$GLOBALS['ff_test_ext_object_cache'] = true;
+		$GLOBALS['ff_test_object_cache']     = array();
+		$_SERVER['REMOTE_ADDR']              = '8.8.8.8';
+
+		$this->invoke_private(
+			$this->purchase_instance(),
+			'redirect',
+			array(
+				array(
+					'payment_method'     => 'chip',
+					'fluentform_payment' => 7,
+					'transaction_hash'   => 'hash_123',
+				),
+			)
+		);
+
+		$this->assertNotEmpty( $GLOBALS['ff_test_payment_view'], 'The payer must still see the stored result view.' );
+
+		foreach ( $old as $key => $value ) {
+			$global = 'ff_test_' . $key;
+			if ( 'wpdb' === $key ) {
+				$global = 'wpdb';
+			} elseif ( 'http' === $key ) {
+				$global = 'ff_test_http_response';
+			} elseif ( 'remote' === $key ) {
+				$global = null;
+			} elseif ( 'ext' === $key ) {
+				$global = 'ff_test_ext_object_cache';
+			} elseif ( 'view' === $key ) {
+				$global = 'ff_test_payment_view';
+			}
+
+			if ( 'remote' === $key ) {
+				if ( null === $value ) {
+					unset( $_SERVER['REMOTE_ADDR'] );
+				} else {
+					$_SERVER['REMOTE_ADDR'] = $value;
+				}
+			} elseif ( null === $value ) {
+				unset( $GLOBALS[ $global ] );
+			} else {
+				$GLOBALS[ $global ] = $value;
+			}
+		}
+	}
+
+	/**
+	 * An oversized declared refund body returns 413.
+	 */
+	public function test_refund_callback_returns_413_for_oversized_content_length() {
+		$old_status = $GLOBALS['ff_test_status'] ?? null;
+		$old_length = $_SERVER['CONTENT_LENGTH'] ?? null;
+
+		$GLOBALS['ff_test_status'] = array();
+		$_SERVER['CONTENT_LENGTH']  = '65537';
+
+		$this->invoke_private( $this->purchase_instance(), 'refund_callback' );
+
+		$this->assertSame( array( 413 ), $GLOBALS['ff_test_status'] );
+
+		if ( null === $old_status ) {
+			unset( $GLOBALS['ff_test_status'] );
+		} else {
+			$GLOBALS['ff_test_status'] = $old_status;
+		}
+		if ( null === $old_length ) {
+			unset( $_SERVER['CONTENT_LENGTH'] );
+		} else {
+			$_SERVER['CONTENT_LENGTH'] = $old_length;
+		}
+	}
+
+	/**
 	 * The plugin registers its hooks even though it is loaded by the bootstrap.
 	 */
 	public function test_hooks_are_registered_on_load() {
@@ -389,6 +573,13 @@ class FF_Chip_Test_Wpdb {
 	public $prepared = array();
 
 	/**
+	 * Last connection-local LAST_INSERT_ID() value.
+	 *
+	 * @var int
+	 */
+	public $last_insert_id = 0;
+
+	/**
 	 * Result returned by get_var().
 	 *
 	 * @var string|null
@@ -424,12 +615,9 @@ class FF_Chip_Test_Wpdb {
 	 */
 	public function get_var( $query ) {
 		$this->queries[] = $query;
-		$prepared        = $this->prepared;
 
-		if ( ! empty( $prepared ) && false !== strpos( $prepared[0], 'SELECT option_value' ) ) {
-			$name = $prepared[1][0] ?? '';
-
-			return $this->options_rows[ $name ] ?? null;
+		if ( false !== strpos( $query, 'LAST_INSERT_ID' ) ) {
+			return $this->last_insert_id;
 		}
 
 		return $this->next_return;
@@ -447,17 +635,24 @@ class FF_Chip_Test_Wpdb {
 		if ( ! empty( $prepared ) && false !== strpos( $prepared[0], 'INSERT INTO' ) ) {
 			$args   = $prepared[1];
 			$name   = $args[0] ?? '';
-			$insert = $args[1] ?? '';
+			$insert = ( $args[1] ?? '' ) . ':1';
 			$now    = (int) ( $args[2] ?? 0 );
 
 			if ( ! isset( $this->options_rows[ $name ] ) ) {
 				$this->options_rows[ $name ] = $insert;
+				$this->last_insert_id        = 1;
 			} else {
 				$parts  = explode( ':', $this->options_rows[ $name ] );
 				$expiry = (int) ( $parts[0] ?? 0 );
 				$count  = (int) ( $parts[1] ?? 0 );
 
-				$this->options_rows[ $name ] = $expiry <= $now ? $insert : $expiry . ':' . ( $count + 1 );
+				if ( $expiry <= $now ) {
+					$this->options_rows[ $name ] = $insert;
+					$this->last_insert_id        = 1;
+				} else {
+					$this->options_rows[ $name ] = $expiry . ':' . ( $count + 1 );
+					$this->last_insert_id        = $count + 1;
+				}
 			}
 		}
 

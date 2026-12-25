@@ -489,25 +489,32 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 
 		$window = self::RATE_LIMIT_WINDOW;
 		$now    = time();
-		$prefix = (string) ( $now + $window ) . ':';
+		$prefix = (string) ( $now + $window );
 		$name   = '_ff_chip_rl_' . $key;
-		$insert = $prefix . '1';
 		$table  = $wpdb->options;
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
 		$sql = $wpdb->prepare(
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name comes from $wpdb->options.
-			"INSERT INTO {$table} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = IF(CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d, %s, CONCAT(SUBSTRING_INDEX(option_value, ':', 1), ':', CAST(SUBSTRING_INDEX(option_value, ':', -1) AS UNSIGNED) + 1))",
+			"INSERT INTO {$table} (option_name, option_value, autoload) VALUES (%s, CONCAT(%s, ':', LAST_INSERT_ID(1)), 'no') ON DUPLICATE KEY UPDATE option_value = IF(CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d, CONCAT(%s, ':', LAST_INSERT_ID(1)), CONCAT(SUBSTRING_INDEX(option_value, ':', 1), ':', LAST_INSERT_ID(CAST(SUBSTRING_INDEX(option_value, ':', -1) AS UNSIGNED) + 1)))",
 			$name,
-			$insert,
+			$prefix,
 			$now,
-			$insert
+			$prefix
 		);
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Atomic fixed-window rate-limit counter; no object cache is available.
-		$wpdb->query( $sql );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Atomic fixed-window rate-limit counter; no object cache is available.
-		$stored = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$table} WHERE option_name = %s", $name ) );
-		$parts  = explode( ':', (string) $stored );
-		$count  = isset( $parts[1] ) ? (int) $parts[1] : 1;
+		$result = $wpdb->query( $sql );
+		if ( false === $result ) {
+			return false;
+		}
+
+		// LAST_INSERT_ID(expr) was set by the INSERT/UPDATE above in this
+		// connection, so this returns this request's own count even when a
+		// concurrent request updates the row before this SELECT runs.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Connection-local LAST_INSERT_ID() read.
+		$count = (int) $wpdb->get_var( 'SELECT LAST_INSERT_ID()' );
+		if ( $count < 1 ) {
+			return false;
+		}
 
 		if ( function_exists( 'wp_rand' ) && 1 === wp_rand( 1, 100 ) ) {
 			$this->delete_expired_rate_limit_rows();
