@@ -3,7 +3,7 @@ Contributors: chipasia, wanzulnet
 Tags: chip
 Requires at least: 6.1
 Tested up to: 7.2
-Stable tag: 1.1.5
+Stable tag: 1.1.6
 Requires PHP: 7.4
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
@@ -30,6 +30,10 @@ This plugin will enable your Fluent Forms Pro to be integrated with CHIP as per 
 * Confirmation page after successful payment.
 
 == Changelog ==
+
+= 1.1.6 2026-12-26 =
+* Fixed   - An unavailable configured DuitNow QR or Shopee Pay payment-method group now keeps the configured whitelist fail-closed instead of silently allowing every payment method.
+* Changed - Workflow inputs, release tags and deploy inputs now pass through environment variables, workflow dispatch jobs are restricted to the default branch, actions are pinned to commit SHAs and permissions are least-privilege.
 
 = 1.1.5 2026-12-25 =
 * Fixed   - A failed CHIP status re-query could mark a pending, paid, or refunded transaction as failed. Only explicit failed, expired, or cancelled statuses are now treated as failures.
