@@ -126,9 +126,7 @@ class Chip_Fluent_Forms_WhitelistResolutionTest extends TestCase {
 		$result = $this->resolve( $whitelist, array( 'fpx' ) );
 
 		$this->assertNotEmpty( $result, 'The whitelist must not become empty and be unset by the caller.' );
-		foreach ( $members as $member ) {
-			$this->assertContains( $member, $result );
-		}
+		$this->assertSame( $members, $result );
 	}
 
 	/**
