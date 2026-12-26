@@ -8,10 +8,12 @@ jobs:
   build-and-release:
     name: Build and Upload Release Zip
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Prepare plugin folder
         run: |
@@ -27,7 +29,8 @@ jobs:
           echo "✅ Created chip-for-fluent-forms.zip (root folder: chip-for-fluent-forms/)"
 
       - name: Upload release asset
-        run: |
-          gh release upload "${{ github.event.release.tag_name }}" chip-for-fluent-forms.zip --clobber
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$TAG_NAME" chip-for-fluent-forms.zip --clobber

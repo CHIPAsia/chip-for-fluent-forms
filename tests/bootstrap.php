@@ -22,6 +22,10 @@ if ( ! defined( 'FF_CHIP_FSLUG' ) ) {
 	define( 'FF_CHIP_FSLUG', 'fluent_form_chip' );
 }
 
+if ( ! defined( 'MINUTE_IN_SECONDS' ) ) {
+	define( 'MINUTE_IN_SECONDS', 60 );
+}
+
 require_once __DIR__ . '/../vendor/autoload.php';
 
 // ---------------------------------------------------------------------------
@@ -255,6 +259,7 @@ if ( ! class_exists( 'FluentFormPro\Payments\PaymentMethods\BaseProcessor' ) ) {
 	eval(
 		'namespace FluentFormPro\Payments\PaymentMethods;
 		class BaseProcessor {
+			public $form;
 			public function __construct() {}
 			protected function add_action() {}
 			public function setSubmissionId( $id ) { $GLOBALS[\'ff_test_submission_id\'] = $id; }

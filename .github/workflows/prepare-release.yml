@@ -12,20 +12,23 @@ jobs:
   bump-and-pr:
     name: Bump Version and Open PR
     runs-on: ubuntu-latest
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     permissions:
       contents: write
       pull-requests: write
+    env:
+      RELEASE_VERSION: ${{ github.event.inputs.version }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Validate version format
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$RELEASE_VERSION"
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "❌ Error: Version must be in X.Y.Z format (e.g., 1.3.0)"
             exit 1
@@ -34,7 +37,7 @@ jobs:
 
       - name: Check version does not already exist
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$RELEASE_VERSION"
           # Our release history uses plain tags (1.1.2) and deploy.yml
           # accepts both forms, so guard against either one existing.
           for TAG in "$VERSION" "v${VERSION}"; do
@@ -50,7 +53,7 @@ jobs:
           echo "✅ Version ${VERSION} is new"
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
 
@@ -69,8 +72,10 @@ jobs:
 
       - name: Get diff since previous tag
         id: diff
+        env:
+          PREVIOUS_TAG_VALUE: ${{ steps.prev_tag.outputs.tag }}
         run: |
-          PREVIOUS_TAG="${{ steps.prev_tag.outputs.tag }}"
+          PREVIOUS_TAG="$PREVIOUS_TAG_VALUE"
           if [ -n "$PREVIOUS_TAG" ]; then
             git diff "$PREVIOUS_TAG..HEAD" --stat > diff.txt
             echo "" >> diff.txt
@@ -89,7 +94,7 @@ jobs:
           AI_API_URL: ${{ vars.AI_API_URL }}
           AI_MODEL: ${{ vars.AI_MODEL || 'gemini-3-flash-preview:cloud' }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$RELEASE_VERSION"
           TODAY=$(date +%Y-%m-%d)
           python scripts/generate_release_notes.py diff.txt "$VERSION" > changelog_entry.md
 
@@ -109,7 +114,7 @@ jobs:
 
       - name: Bump version and update changelog
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$RELEASE_VERSION"
           bash ./scripts/bump-version.sh --yes --changelog-file changelog_entry.md "$VERSION"
 
       - name: Clean up temporary files
@@ -121,7 +126,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$RELEASE_VERSION"
           BRANCH="release/v${VERSION}"
 
           git checkout -b "$BRANCH"
@@ -133,7 +138,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$RELEASE_VERSION"
           BRANCH="release/v${VERSION}"
 
           # Check if PR already exists
@@ -172,7 +177,7 @@ jobs:
 
       - name: Summary
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$RELEASE_VERSION"
           BRANCH="release/v${VERSION}"
           echo ""
           echo "═══════════════════════════════════════"

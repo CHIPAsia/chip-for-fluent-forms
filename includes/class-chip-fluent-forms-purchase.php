@@ -985,6 +985,13 @@ class Chip_Fluent_Forms_Purchase extends BaseProcessor {
 		$final             = array_values( array_diff( $expanded, $all_group_members ) );
 		$final             = array_merge( $final, $resolved );
 
+		// If no configured member is available, keep the expanded whitelist
+		// instead of returning an empty list. The caller unsets an empty
+		// whitelist, which would silently allow every payment method.
+		if ( empty( $final ) && ! empty( $expanded ) ) {
+			return $expanded;
+		}
+
 		return $final;
 	}
 

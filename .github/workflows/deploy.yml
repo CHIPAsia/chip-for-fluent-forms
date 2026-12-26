@@ -21,10 +21,13 @@ jobs:
     name: Deploy to WordPress.org SVN
     runs-on: ubuntu-latest
     environment: wordpress-org
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -37,15 +40,25 @@ jobs:
 
       - name: Determine stage and version
         id: vars
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          STAGE_INPUT: ${{ github.event.inputs.stage }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            STAGE="${{ github.event.inputs.stage }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            STAGE="$STAGE_INPUT"
           else
             STAGE="release"
           fi
+          case "$STAGE" in
+            trunk|release) ;;
+            *)
+              echo "❌ Invalid deployment stage: $STAGE"
+              exit 1
+              ;;
+          esac
           echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
 
-          if [ "$STAGE" = "release" ] && [ "${{ github.event_name }}" = "push" ]; then
+          if [ "$STAGE" = "release" ] && [ "$EVENT_NAME" = "push" ]; then
             TAG_NAME="${GITHUB_REF##*/}"
             VERSION="${TAG_NAME#v}"
           else
@@ -56,9 +69,10 @@ jobs:
           echo "📦 Version: $VERSION"
 
       - name: Verify deploy commit is on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           # Only reviewed code that reached the default branch may be published.
-          DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
           git fetch --no-tags origin "$DEFAULT_BRANCH"
           if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
             echo "❌ Refusing to publish: $GITHUB_SHA is not on $DEFAULT_BRANCH"
@@ -71,12 +85,15 @@ jobs:
 
       - name: Revert stable tag for trunk deploy
         if: steps.vars.outputs.stage == 'trunk'
+        env:
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
         run: |
           # For trunk testing, keep Stable tag pointing to the version currently
           # live on WordPress.org (source of truth from SVN trunk readme.txt).
           svn export --force \
-            --username "${{ secrets.SVN_USERNAME }}" \
-            --password "${{ secrets.SVN_PASSWORD }}" \
+            --username "$SVN_USERNAME" \
+            --password "$SVN_PASSWORD" \
             --non-interactive \
             "https://plugins.svn.wordpress.org/chip-for-fluent-forms/trunk/readme.txt" \
             /tmp/svn-readme.txt >/dev/null 2>&1 || true
@@ -150,6 +167,7 @@ jobs:
         env:
           SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
           SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
+          VERSION: ${{ steps.vars.outputs.version }}
         run: |
           cd svn-repo
           svn add --force . > /dev/null 2>&1 || true
@@ -157,7 +175,7 @@ jobs:
             svn delete "$f" --force
           done
           svn commit \
-            -m "Update trunk to ${{ steps.vars.outputs.version }} for testing" \
+            -m "Update trunk to ${VERSION} for testing" \
             --username "$SVN_USERNAME" \
             --password "$SVN_PASSWORD" \
             --non-interactive
@@ -168,8 +186,8 @@ jobs:
         env:
           SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
           SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
+          VERSION: ${{ steps.vars.outputs.version }}
         run: |
-          VERSION="${{ steps.vars.outputs.version }}"
           cd svn-repo
 
           # Add new files
@@ -218,9 +236,9 @@ jobs:
 
       - name: Extract changelog for release notes
         if: steps.vars.outputs.stage == 'release'
+        env:
+          VERSION: ${{ steps.vars.outputs.version }}
         run: |
-          VERSION="${{ steps.vars.outputs.version }}"
-
           # Extract the latest changelog entry from changelog.txt (portable awk)
           awk '/^== Changelog ==/ { getline; getline; print; while (getline > 0 && NF > 0) print }' changelog.txt > release_notes.md
 
@@ -231,8 +249,8 @@ jobs:
         if: steps.vars.outputs.stage == 'release'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.vars.outputs.version }}
         run: |
-          VERSION="${{ steps.vars.outputs.version }}"
           TAG="v${VERSION}"
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release edit "$TAG" --notes-file release_notes.md
@@ -246,6 +264,7 @@ jobs:
         if: steps.vars.outputs.stage == 'release'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.vars.outputs.version }}
         run: |
-          TAG="v${{ steps.vars.outputs.version }}"
+          TAG="v${VERSION}"
           gh release upload "$TAG" chip-for-fluent-forms.zip --clobber || true
